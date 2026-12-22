@@ -109,6 +109,23 @@ def sync():
     save("sync", dict(events=[dict(kind="beep_flash", a=f, b=f + 5) for f in at], beeps=[f / fps for f in at]), gen(), (w, h), fps, a)
 
 # ---------- sound ----------
+def camera():
+    """Two-second shots, each with one known camera move (as seen on screen) and, in some, something moving the other way."""
+    w, h, n = 960, 540, 60; T = []; plan = ["still", "right", "left", "up", "down", "in", "out", "clockwise", "anticlockwise", "still", "right", "left", "in"]
+    def frames():
+        for i, m in enumerate(plan):
+            big = texture(1920, 1080, 40 + i, 8); busy = i >= 9; T.append(dict(start=round(i * n / 30, 3), end=round((i + 1) * n / 30, 3), move=m, busy=busy))
+            for k in range(n):
+                t = k / (n - 1); x, y, z, r = 960, 540, 1.0, 0
+                if m in ("right", "left"): x += (t - .5) * 360 * (1 if m == "right" else -1)
+                if m in ("up", "down"): y += (t - .5) * 240 * (1 if m == "down" else -1)
+                if m in ("in", "out"): z = 1 + .35 * (t if m == "in" else 1 - t)
+                if m.endswith("clockwise"): r = 14 * (t - .5) * (1 if m == "clockwise" else -1)
+                M = cv2.getRotationMatrix2D((x, y), r, z); M[:, 2] += (w / 2 - x, h / 2 - y); f = cv2.warpAffine(big, M, (w, h))          # a camera turning clockwise makes the scene turn the other way
+                if busy: cv2.rectangle(f, (int(100 + (1 - t) * 500), 150), (int(330 + (1 - t) * 500), 480), (30, 60, 200), -1)
+                yield f
+    save("camera", dict(moves=T, events=[]), frames(), (w, h))
+
 def lay(items, gap=.7, lead=.5):
     """Put utterances one after another; returns the track and [(start, end, item)]."""
     t, parts, truth = lead, [np.zeros(int(lead * SR), np.float32)], []

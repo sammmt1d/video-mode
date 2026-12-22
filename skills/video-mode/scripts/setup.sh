@@ -32,13 +32,13 @@ get() { # sha256, place under models/, then one or more sources
 }
 rm -f "$H/.missing"; say "installing (first use only)"
 HF=https://huggingface.co; GH=https://github.com/k2-fsa/sherpa-onnx/releases/download
-P=sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8; C=sherpa-onnx-ced-small-audio-tagging-2024-04-19; N=sherpa-onnx-pyannote-segmentation-3-0
+P=sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8; C=sherpa-onnx-ced-base-audio-tagging-2024-04-19; N=sherpa-onnx-pyannote-segmentation-3-0
 system & python_ &
 get 92a10bd9c23936ea0566c29f963bc57c2a5df4261b6a8921c39abea66557ca8b $P/encoder.int8.onnx $HF/csukuangfj/$P/resolve/main/encoder.int8.onnx &
 get 4d097bae3bac5c96018d5293ba39f1b657296102b142affda40378f38b020f41 $P/decoder.int8.onnx $HF/csukuangfj/$P/resolve/main/decoder.int8.onnx &
 get 77a29f3e5ac7d37074e0af465391b80f314015d5b97f0f90c6c7767f1d56f428 $P/joiner.int8.onnx $HF/csukuangfj/$P/resolve/main/joiner.int8.onnx &
 get ec182b70dd42113aff6c5372c75cac58c952443eb22322f57bbd7f53977d497d $P/tokens.txt $HF/csukuangfj/$P/resolve/main/tokens.txt &
-get ccb9f661014c047e5878a140eda1d816b5579a9ac32a196f062240872e32f489 $C/model.int8.onnx $HF/k2-fsa/$C/resolve/main/model.int8.onnx &
+get 05c59be9615f6e24a34534ab8d7be782c912ac241d5ed73989b75177becdd312 $C/model.int8.onnx $HF/k2-fsa/$C/resolve/main/model.int8.onnx &
 get cdd1049833c4b86127c2773ac0d14a2754b6a6d0d1798002ed5c66e699708429 $C/class_labels_indices.csv $HF/k2-fsa/$C/resolve/main/class_labels_indices.csv &
 get 220ad67ca923bef2fa91f2390c786097bf305bceb5e261d4af67b38e938e1079 $N/model.onnx $HF/csukuangfj/$N/resolve/main/model.onnx &
 get 9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6 silero_vad.onnx $GH/asr-models/silero_vad.onnx &
@@ -52,7 +52,7 @@ again() { # folder, archive on GitHub, its sha256
   say "trying the second source for $1"; curl -fsSL --retry 3 -o "$M/a.tar.bz2" "$GH/$2" && [ "$(sum "$M/a.tar.bz2")" = "$3" ] &&
     "$H/venv/bin/python" -I -c 'import sys,tarfile; tarfile.open(sys.argv[1]).extractall(sys.argv[2], filter="data")' "$M/a.tar.bz2" "$M" && sed -i.bak "\#/$1/#d" "$H/.missing"; rm -f "$M/a.tar.bz2" "$H/.missing.bak"
 }
-again $C audio-tagging-models/$C.tar.bz2 a3c9ef3e7f8dcf2720b148bb3c32a882a896a4abb00450a6c091772c54d11ef5
+again $C audio-tagging-models/$C.tar.bz2 8d961778eff7ac71bde8ef99a27c979ec86d16bc226b20c138f583a2b66735ff
 again $N speaker-segmentation-models/$N.tar.bz2 24615ee884c897d9d2ba09bb4d30da6bb1b15e685065962db5b02e76e4996488
 if [ -s "$H/.missing" ]; then say "usable, but some models are missing; they will be retried next time"; else rm -f "$H/.missing"; touch "$H/ready-v2"; say "ready in $((SECONDS - t0))s"; fi
 exit 0

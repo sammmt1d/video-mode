@@ -5,6 +5,7 @@ not represented in the output is listed in COVERAGE.md instead of being dropped 
 """
 import argparse, shlex, csv, difflib, hashlib, json, math, os, re, shutil, subprocess, sys, time
 from itertools import permutations
+from concurrent.futures import ThreadPoolExecutor
 from multiprocessing import get_context
 from pathlib import Path
 
@@ -119,6 +120,10 @@ def look_budget(sec):
 def block_max(img):
     return cv2.resize(img, (img.shape[1] // BLOCK, img.shape[0] // BLOCK), interpolation=cv2.INTER_AREA).max(axis=2)
 
+def rate(s):
+    try: a, b = str(s).split("/"); return min(240.0, int(a) / int(b)) or 30.0
+    except (ValueError, ZeroDivisionError): return 30.0
+
 def scan(job):
     """Decode every frame once. Returns timing, a change map per frame (camera movement removed) and overall change."""
     v, disp = job.video, job.vf_display()
@@ -129,6 +134,7 @@ def scan(job):
            "-map", f"0:{v['index']}", *passthrough(), "-enc_time_base", "-1", "-f", "framehash", "-hash", "murmur3", hashf,
            "-map", f"0:{v['index']}", *passthrough(), "-vf", (disp + "," if disp else "") + f"scale={W}:{H}:flags=area", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"]
     maps, blinks, whole, moves, prev, prev2, size = [], [], [], [], None, None, W * H * 3
+    every = max(1, round(rate(v.get("fps")) / 10)); cs = (320, max(16, round(320 * H / W))) if W >= H else (max(16, round(320 * W / H)), 320); fine = max(1, round(rate(v.get("fps")) / 30)); views, cam, crew = [], [], ThreadPoolExecutor(1)
     shift = lambda im, x, y: cv2.warpAffine(im, np.float32([[1, 0, x], [0, 1, y]]), (W, H), borderMode=cv2.BORDER_REPLICATE)
     small = (160, max(16, round(160 * H / W))) if W >= H else (max(16, round(160 * W / H)), 160)
     win = cv2.createHanningWindow(small, cv2.CV_32F); k = W / small[0]
@@ -151,6 +157,11 @@ def scan(job):
                     if abs(m2[0]) + abs(m2[1]) > .15: d2 = np.minimum(d2, block_max(cv2.absdiff(im, shift(prev2[0], *m2))))
                     blinks[-2] = cv2.subtract(np.minimum(d, maps[-2]), d2)          # differs from both neighbours, which agree with each other
             prev2 = prev; prev = (im, g)
+            t = len(maps) - 1
+            if t % fine == 0:
+                views.append((t, cv2.resize(cv2.cvtColor(im, cv2.COLOR_RGB2GRAY), cs, interpolation=cv2.INTER_AREA)))
+                if len(views) > 1 and t - views[0][0] >= every: cam.append(crew.submit(camera_steps, views)); views = views[-1:]
+        if len(views) > 1: cam.append(crew.submit(camera_steps, views))
         pr.wait()
     if not maps: die("no video frames could be decoded; see decode_errors.log")
     tb, meta = 1.0, []
@@ -159,7 +170,57 @@ def scan(job):
         elif not line.startswith("#"): c = [x.strip() for x in line.split(",")]; meta.append((int(c[2]) * tb, int(c[3]) * tb, c[5]))
     hashf.unlink()
     if len(meta) != len(maps): die(f"internal mismatch: {len(meta)} hashed frames but {len(maps)} compared")
-    return meta, np.stack(maps), np.stack(blinks), np.array(whole), np.array(moves)
+    return meta, np.stack(maps), np.stack(blinks), np.array(whole), np.array(moves), [q for f in cam for q in f.result()]
+
+def camera_steps(views):
+    """One reading over the whole step; when that is unclear (fast, shaky, or much else is moving), frame by frame."""
+    (a, x), (b, y) = views[0], views[-1]; m = camera_step(x, y)
+    return [(a, b, m)] if m or len(views) < 3 else [(p, q, camera_step(u, v, .15)) for (p, u), (q, v) in zip(views, views[1:])]
+
+def camera_step(a, b, sure=.4):
+    """How the view as a whole moved from picture a to b: right, down (fractions of the picture), zoom, turn in degrees. None when unclear."""
+    p = cv2.goodFeaturesToTrack(a, 300, .002, 9)
+    if p is None or len(p) < 12: return None
+    q, ok, _ = cv2.calcOpticalFlowPyrLK(a, b, p, None, winSize=(21, 21), maxLevel=4); ok = ok.ravel() == 1
+    if ok.sum() < 12: return None
+    M, inl = cv2.estimateAffinePartial2D(p[ok], q[ok], ransacReprojThreshold=1.5)
+    if M is None or inl.mean() < sure or inl.sum() < 12 or sure < .4 and inl.sum() < 36: return None
+    h, w = a.shape; c = M @ np.array([w / 2, h / 2, 1]); r = p[ok][inl.ravel() == 1].reshape(-1, 2)
+    if np.ptp(r[:, 0]) < .5 * w or np.ptp(r[:, 1]) < .35 * h: return None               # only one object agrees, not the scene
+    return -(c[0] / w - .5), -(c[1] / h - .5), math.log(max(1e-3, math.hypot(M[0, 0], M[1, 0]))), math.degrees(math.atan2(-M[1, 0], M[0, 0]))
+
+def camera_moves(cam, times, cuts):
+    """[(start, end, words)] for every stretch in which the view keeps going one way, plus shaking."""
+    names = ((("left", "right"), .05, "moves {}"), (("up", "down"), .06, "tilts/moves {}"), (("out", "in"), .06, "zooms/moves {}"), (("anticlockwise", "clockwise"), 4, "turns {}")); out = []
+    shots = [0, *np.flatnonzero(cuts).tolist(), len(times)]
+    for p, q in zip(shots, shots[1:]):
+        S = [(a, b, m) for a, b, m in cam if a >= p and b < q and m]
+        if len(S) < 3: continue
+        R = np.array([m for _, _, m in S]); W_ = np.array([b - a for a, b, _ in S], float)[:, None]; near_ = [np.median((R / W_)[max(0, k - 3):k + 4], axis=0) for k in range(len(S))]
+        S = [s for s, m, w, r in zip(S, R, W_, near_) if np.abs(m / w - r)[:2].max() * w[0] < .02 + .5 * np.abs(r[:2]).max() * w[0]]          # a reading unlike its neighbours is a slip
+        if len(S) < 3: continue
+        A = np.array([m for _, _, m in S]); own = []; t0, t1 = np.array([times[a] for a, _, _ in S]), np.array([times[b] for _, b, _ in S])
+        for i, (words, enough, say) in enumerate(names):
+            v = A[:, i]; sm = np.array([v[np.abs((t0 + t1) / 2 - (x + y) / 2) <= .35].mean() for x, y in zip(t0, t1)]); run_ = []
+            for k in range(len(v)):                     # a run ends when the direction turns or the view rests
+                go = 0 if abs(sm[k]) < .15 * enough * (t1[k] - t0[k]) else int(np.sign(sm[k]))
+                if run_ and run_[-1][2] == go and t0[k] - t1[run_[-1][1]] < .5: run_[-1][1] = k
+                else: run_.append([k, k, go])
+            for a, b, go in run_:
+                total = float(v[a:b + 1].sum())
+                if go and abs(total) >= enough and np.sign(total) == go:
+                    size = f"{abs(total):.0f} degrees" if i == 3 else f"{100 * (math.exp(abs(total)) - 1):.0f}%" if i == 2 else f"{100 * abs(total):.0f}% of the picture"
+                    own.append((abs(total) / enough, float(t0[a]), float(t1[b]), say.format(words[total > 0]) + f" ({size})"))
+        own = sorted(sorted(own, reverse=True)[:3 + round(.5 * (t1[-1] - t0[0]))], key=lambda e: e[1]); G = []                                # the clearest moves; what happens together goes on one line
+        for r, a, b, say in own:
+            g = next((g for g in G if min(b, g[1]) - max(a, g[0]) > .6 * (max(b, g[1]) - min(a, g[0]))), None)
+            if g: g[0], g[1] = min(a, g[0]), max(b, g[1]); g[2].append(say)
+            else: G.append([a, b, [say]])
+        out += [(a, b, ", ".join(w)) for a, b, w in G]
+        jit = np.abs(np.diff(A[:, :2], axis=0)).sum(axis=1)
+        jit = jit / np.maximum(1e-3, np.diff((t0 + t1) / 2)) / 10
+        if len(jit) > 6 and np.median(jit) > .012: out.append((float(t0[0]), float(t1[-1]), "shakes (hand-held)"))
+    return sorted(out)
 
 def find_cuts(whole, fps):
     cuts, r = np.zeros(len(whole), bool), max(12, round(.4 * fps))
@@ -265,7 +326,7 @@ def pick_closeups(ev, room, whole):
 
 def stage_frames(job, a):
     if not job.video: return
-    t0 = time.time(); meta, maps, blinks, whole, moves = scan(job); T = len(meta); times = np.array([m[0] for m in meta])
+    t0 = time.time(); meta, maps, blinks, whole, moves, cam = scan(job); T = len(meta); times = np.array([m[0] for m in meta])
     end = meta[-1][0] + (meta[-1][1] or (times[-1] - times[0]) / max(1, T - 1)); fps = (T - 1) / max(1e-6, times[-1] - times[0]) if T > 1 else 30
     cuts = find_cuts(whole, fps); ev = find_events(maps, blinks, cuts, whole, fps); gh, gw = maps.shape[1:]
     want = look_budget(end); picks, read = choose_frames(whole, times, cuts, want); rank_events(ev, cuts, fps, T, (gw, gh))
@@ -277,7 +338,7 @@ def stage_frames(job, a):
         for i, (t, _, h) in enumerate(meta): w.writerow([i, f"{t:.6f}", h, int(cuts[i]), f"{whole[i]:.2f}", f"{moves[i][0]:.1f}", f"{moves[i][1]:.1f}", int(maps[i].max()), f"{maps[i].mean():.2f}"])
     chosen = {id(e) for e in real}
     jsave(job.p("moments.json"), [dict(id=i, time=e["time"], first=e["a"], last=e["b"], gone=e["gone"], gone_frame=e.get("off"), box=e["norm"], strength=round(e["rank"], 2), show=e["show"], at=e["at"], undo_of=e.get("was"), kept=id(e) in chosen) for i, e in enumerate(ev)])
-    jsave(job.p("frames.json"), dict(decoded=T, packets=job.video["packets"], unique=len({m[2] for m in meta}), whole=picks, read=read, kept=len(keep), cuts=int(cuts.sum()), moments=len(ev), moments_kept=len(real), end=end, fps=round(fps, 3),
+    jsave(job.p("frames.json"), dict(camera=[(round(p, 3), round(q, 3), w) for p, q, w in camera_moves(cam, times, cuts)], decoded=T, packets=job.video["packets"], unique=len({m[2] for m in meta}), whole=picks, read=read, kept=len(keep), cuts=int(cuts.sum()), moments=len(ev), moments_kept=len(real), end=end, fps=round(fps, 3),
                                      decode_errors=sum(1 for _ in open(job.p("decode_errors.log")))))
     log(f"  {T} frames checked in {time.time() - t0:.1f}s: {int(cuts.sum())} cuts, {len(real)} sudden changes, {len(keep)} frames kept")
 
@@ -367,12 +428,13 @@ def stage_sheets(job, a):
     tile = lay(items, "frames", 20, asp)
     # close-ups of sudden changes that the whole frames do not already show clearly
     seen, extra, read = set(whole), [], 0; lines = (jload(job.p("text.json")) or {}).get("lines", [])
-    M = [m for m in jload(job.p("moments.json")) if m["kept"]]
+    M_ = jload(job.p("moments.json")); M = [m for m in M_ if m["kept"]]
     for m in M:
         b = m["box"]; big = max((b[2] - b[0]) * tile, (b[3] - b[1]) * tile / asp)
         shown = seen & set(m["show"]) if m["last"] > m["first"] else [n for n in whole if m["first"] <= n < (m["gone_frame"] or m["last"] + max(2, fi["fps"]))]
         if shown and big >= 70: continue
         if any(L["score"] > .93 and L["frames"][0] <= m["show"][-1] <= L["frames"][1] and covers(b, L["box"]) > .5 and covers([L["box"][0] - .04, L["box"][1] - .03, L["box"][2] + .04, L["box"][3] + .03], b) > .6 for L in lines): read += 1; continue
+        if m["undo_of"] is not None and M_[m["undo_of"]]["strength"] >= .8: continue        # its appearance is pictured; "for 12f" says when it went
         extra.append(dict(m, rank=m["strength"], norm=m["box"]))
     pick = pick_closeups(extra, len(whole), whole)
     items = []
@@ -518,7 +580,8 @@ def voice_at(who, s, e, prefer=None):
     have = {}
     for p, q, sp in who or []: have[sp] = have.get(sp, 0) + max(0, min(e, q + .15) - max(s, p - .15))
     have = {k: v for k, v in have.items() if v > 0}
-    return prefer if prefer in have else max(have, key=have.get) if have else None
+    if have: return prefer if prefer in have else max(have, key=have.get)
+    d = min(((max(p - e, s - q), sp) for p, q, sp in who or []), default=(9, None)); return d[1] if d[0] < 1 else None
 
 def apart(L, x, s, e, who):
     """Words of two people talking at once, each voice transcribed on its own."""
@@ -648,18 +711,26 @@ def tag_sounds(x, dur):
         db = 20 * math.log10(float(np.sqrt(np.mean(here ** 2))) + 1e-9) if len(here) else -120
         rows.append((k, db, {} if 20 * math.log10(float(np.abs(w).max()) + 1e-9) < -70 else tag(np.pad(w, (0, max(0, 4 * SR - len(w)))))))
     B, ev = bursts(x), []
+    even = lambda w: w * min(30, .07 / (float(np.sqrt(np.mean(w ** 2))) + 1e-9)); guess = {}
     for a, b in B:                                      # each sound alone, evened out, then weighed together with its surroundings
-        w = x[int(max(0, a - .05) * SR):int(min(b + .05, a + 6) * SR)]; w = w * min(30, .07 / (float(np.sqrt(np.mean(w ** 2))) + 1e-9)); z = tag(np.pad(w, (0, max(0, 2 * SR - len(w)))))
+        w = x[int(max(0, a - .05) * SR):int(min(b + .05, a + 6) * SR)]; w = even(w); z = tag(np.pad(w, (0, max(0, 2 * SR - len(w)))))
         near_ = [r[2] for r in rows if min(r[0] + 2.5, b) - max(r[0] - 1.5, a) >= .6 * min(b - a, 4)]; c = {n: max(q.get(n, 0) for q in near_) for n in set().union(*near_)} if near_ else {}
         L = [(n, round(max(z.get(n, 0), c.get(n, 0) if z.get(n, 0) >= .05 else 0), 2)) for n in set(z) | set(c) if z.get(n, 0) >= .3 or z.get(n, 0) >= .05 and c.get(n, 0) >= .5 or z.get(n, 0) >= .08 and z.get(n, 0) + c.get(n, 0) >= .45]
         ev.append([a, b, sorted(L, key=lambda v: -v[1])])
+        if not L: guess[a] = [n for n, p in sorted(z.items(), key=lambda v: -v[1])[:2] if p >= .05]
+        if b - a > 3.2 and voice_p(L) < .5:             # a long stretch may be several sounds back to back
+            k = round((b - a) / 1.5); named = {n for n, _ in L}
+            for i in range(k):
+                p, q = a + (b - a) * i / k, a + (b - a) * (i + 1) / k; new = [(n, v) for n, v in tag(np.pad(even(x[int(p * SR):int(q * SR)]), (0, max(0, 2 * SR - int(q * SR) + int(p * SR))))).items() if v >= .4 and n not in named and n not in VOICE]
+                if new and ev[-1][2] and ev[-1][2][0][0] in {n for n, _ in new} and ev[-1][1] > p - .1: ev[-1][1] = q
+                elif new: ev.append([p, q, sorted(new, key=lambda v: -v[1])])
     live = {}
     for k, _, z in rows:                                # steady or masked sounds that are not distinct bursts: music, rain, engines under speech
         for n, p in z.items():
             if p < .5 or any(a - .5 < k + 1 and b + .5 > k and any(m == n for m, _ in L) for a, b, L in ev): continue
             if n in live and k <= live[n][1]: live[n][1] = k + 1; live[n][2][0] = (n, max(p, live[n][2][0][1]))
-            else: live[n] = [k, k + 1, [(n, p)]]; ev.append(live[n])
-    return dict(rows=rows, events=sorted(ev, key=lambda v: v[0]))
+            elif n not in VOICE: live[n] = [k, k + 1, [(n, p)]]; ev.append(live[n])
+    return dict(rows=rows, events=sorted(ev, key=lambda v: v[0]), guess=guess)
 
 VOICE = {"Speech", "Male speech, man speaking", "Female speech, woman speaking", "Child speech, kid speaking", "Conversation", "Narration, monologue",
          "Singing", "Male singing", "Female singing", "Child singing", "Rapping", "Choir", "Whispering", "Shout", "Yell", "Chant", "Speech synthesizer", "Babbling"}
@@ -752,11 +823,11 @@ def stage_audio(job, a):
         if G is None: T["problems"].append("sound tagging model missing")
         else:
             T["sounds"] = [dict(start=round(s, 2), end=round(min(e, dur), 2), label=n, peak=p, group=i) for i, (s, e, L) in enumerate(G["events"]) for n, p in L[:4]]
-            T["level_curve_db"] = [round(r[1] - 20 * math.log10(gain), 1) for r in G["rows"]]; T["unnamed_sounds"] = [[round(s, 2), round(min(e, dur), 2)] for s, e, L in G["events"] if not L]
+            T["level_curve_db"] = [round(r[1] - 20 * math.log10(gain), 1) for r in G["rows"]]; T["unnamed_sounds"] = [[round(s, 2), round(min(e, dur), 2), G["guess"].get(s, [])] for s, e, L in G["events"] if not L]
         if rec is None and all((MODELS / m).exists() for m in ("silero_vad.onnx", "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8")): rec = Listener()
         if rec is None: T["problems"].append("speech model missing: speech was NOT transcribed")
         else:
-            voices = [(s, e) for s, e, L in (G or {}).get("events", []) if voice_p(L) >= .4]; seg = speech_regions(x, G)
+            voices = [(s, e) for s, e, L in (G or {}).get("events", []) if voice_p(L) >= .5]; seg = speech_regions(x, G)
             t1 = time.time(); who = diarize(x); t2 = time.time()
             if who is None: T["problems"].append("speaker model missing")
             W, both = transcribe(rec, x, seg, who); T["overlaps"] = [[round(s, 2), round(e, 2)] for s, e in both]; T["timing"] = dict(sounds_and_voice=round(t1 - t0, 1), speakers=round(t2 - t1, 1), words=round(time.time() - t2, 1), heard_seconds=round(rec.seconds, 1))
@@ -820,6 +891,24 @@ def covers(m, box):
     i = max(0, min(m[2], box[2]) - max(m[0], box[0])) * max(0, min(m[3], box[3]) - max(m[1], box[1]))
     return i / max(1e-9, (box[2] - box[0]) * (box[3] - box[1]))
 
+def moving(job):
+    with open(job.p("frames.csv")) as f: return np.array([abs(float(r["camera_x"])) + abs(float(r["camera_y"])) for r in csv.DictReader(f)])
+
+def fold(lines, mv, fps):
+    """While the camera moves, one sign is read again and again, often cut off or blurred. Those partial readings are marked as part
+    of the best reading. Captions and other fixed overlays are left alone, and so is anything with a number of its own."""
+    span = lambda t: (t["last"] - t["first"] + 1) / fps; good = lambda t: t["score"] ** 3 * min(24, len(flat(t["text"]))) * (1 + min(2, span(t)))
+    fixed = lambda t: "box0" in t and t["score"] > .9 and span(t) >= .5 and sum(abs(p - q) for p, q in zip(t["box0"], t["box"])) < .012; keep = []
+    for t in sorted(lines, key=good, reverse=True):
+        a = flat(t["text"]); best = None
+        if not fixed(t) and float(np.median(mv[max(0, t["first"] - 2):t["last"] + 3])) > .4 and a:
+            for u in keep:
+                b = flat(u["text"]); same = sum(m.size for m in difflib.SequenceMatcher(None, a, b, autojunk=False).get_matching_blocks())
+                if max(t["first"] - u["last"], u["first"] - t["last"]) > 1.5 * fps or fixed(u) or not set(re.findall(r"\d", a)) <= set(re.findall(r"\d", b)): continue
+                if a in b or len(a) > 3 and same >= .7 * len(a) or len(a) == 3 and same == 3: best = u; break
+        if best: t["part_of"] = best["text"]; best["first"], best["last"] = min(best["first"], t["first"]), max(best["last"], t["last"])
+        else: keep.append(t)
+
 def bands(a, b):
     """Full-width strips where two frames differ, as (top, bottom) fractions; None means re-read everything."""
     d = cv2.resize(cv2.absdiff(a, b), (a.shape[1] // 5, a.shape[0] // 5), interpolation=cv2.INTER_AREA).max(axis=2).astype(np.float32)
@@ -870,7 +959,7 @@ def stage_text(job, a):
         for L in cur:
             t = next((t for t in live if t not in nxt and same_text(t["text"], L["text"]) and near(t["box"], L["box"])), None)
             if not t:
-                t = dict(text=L["text"], score=L["score"], box=L["box"], first=n, last=n, at=i)
+                t = dict(text=L["text"], score=L["score"], box=L["box"], box0=L["box"], first=n, last=n, at=i)
                 if i and not fr[n]["cut"]:                           # find the exact frame it appeared on
                     ms = inside(W[i - 1], n, L["box"]); hit = [m for m in ms if any(same_text(o["text"], L["text"]) for f in m["show"] if f >= m["first"] for o in got.get((f, f"m{m['id']}"), []))]
                     if hit or ms: t["first"] = (hit[0] if hit else ms[-1])["first"]
@@ -901,8 +990,9 @@ def stage_text(job, a):
                      and u["first"] >= t["first"] and u["first"] - t["last"] <= fi["fps"] * .7), None)
         if done: done["typed_from"] = min(done.get("typed_from", t["first"]), t.get("typed_from", t["first"])); continue
         lines.append(t)
+    fold(lines, moving(job), fi["fps"])
     out = [dict(start=round(times[t["first"]], 4), end=round(times[min(t["last"] + 1, T - 1)] if t["last"] + 1 < T else end, 4), text=t["text"], score=t["score"], box=t["box"], frames=[t["first"], min(t["last"], T - 1)],
-                **({"typed_from": round(times[t["typed_from"]], 3)} if "typed_from" in t else {})) for t in lines]
+                **({"part_of": t["part_of"]} if "part_of" in t else {}), **({"typed_from": round(times[t["typed_from"]], 3)} if "typed_from" in t else {})) for t in lines]
     jsave(job.p("text.json"), dict(readings=len(tasks), failures=fails, lines=out))
     log(f"  {len(out)} on-screen text line(s) from {len(tasks)} readings in {time.time() - t0:.0f}s")
 
@@ -926,14 +1016,15 @@ def events(job):
         for g in by.values():
             a, b = g[0]["start"], g[0]["end"]; talk = any(q["start"] < b and q["end"] > a for q in T["speech"]); L = [q for q in g if not (talk and q["label"] in VOICE)]
             if L: ev.append((a, b, "SOUND" + k, ", ".join(f"{q['label']} ({q['peak']:.2f})" for q in L)))
-        ev += [(a, b, "SOUND" + k, "[a sound, not recognised]") for a, b in T.get("unnamed_sounds", []) if not any(q["start"] < b and q["end"] > a for q in T["speech"])]
+        ev += [(a, b, "SOUND" + k, "[a sound, not recognised" + (f"; perhaps {' or '.join(g)}" if g else "") + "]") for a, b, g in T.get("unnamed_sounds", []) if not any(q["start"] < b and q["end"] > a for q in T["speech"])]
     for L in (jload(job.p("text.json")) or {}).get("lines", []):
-        if junk(L): continue
+        if junk(L) or "part_of" in L or L["score"] < .8 and L["end"] - L["start"] < .15: continue
         ev.append((L["start"], L["end"], "TEXT", L["text"] + (" [uncertain]" if L["score"] < .7 else "") + (f" (typed from {ts(L['typed_from'])})" if "typed_from" in L else "")))
     if job.p("frames.csv").exists():
         shot = 1
         for f in job.frames():
             if f["cut"]: shot += 1; ev.append((f["t"], f["t"], "CUT", f"shot {shot} starts"))
+    ev += [(p, q, "CAMERA", w) for p, q, w in (jload(job.p("frames.json")) or {}).get("camera", [])]
     rv = jload(job.p("review.json")) or {}
     by = {}
     for s in jload(job.p("sheets.json")) or []:
@@ -966,7 +1057,7 @@ def cross_check(job):
 
 def look_closer(job):
     """Moments worth a second look, each with the command that settles it."""
-    L, d = [], shlex.quote(str(job.dir)); fi = jload(job.p("frames.json"))
+    L, d = [], "<dir>"; fi = jload(job.p("frames.json"))
     if job.video and fi:
         fr = job.frames(); sh = sorted({n for s in jload(job.p("sheets.json")) or [] if s["sheet"].startswith("frames") for n in s["frames"]}); G = []
         for a, b in zip(sh, sh[1:] + [len(fr) - 1]):
@@ -1008,6 +1099,8 @@ def coverage(job):
             else:
                 if X["failures"]: gap.append(f"{len(X['failures'])} text reading(s) failed.")
                 low, bad = sum(L["score"] < .7 and not junk(L) for L in X["lines"]), sum(map(junk, X["lines"]))
+                frag = sum("part_of" in L for L in X["lines"])
+                if frag: note.append(f"{frag} partial readings of moving signs were folded into the full reading (all are in text.json).")
                 if bad: note.append(f"{bad} text reading(s) too weak to trust are left out of the timeline (all are in text.json).")
                 if low: note.append(f"{low} on-screen text line(s) are uncertain readings.")
         if V["hdr"]: note.append("HDR video: pictures were tone-mapped to normal range for viewing.")
@@ -1037,7 +1130,7 @@ def coverage(job):
 def build(job):
     ev = events(job)
     jsave(job.p("timeline.json"), [dict(start=round(s, 3), end=round(e, 3), type=k, text=t) for s, e, k, t in ev])
-    lines = [f"# Timeline: {Path(job.src).name}", "", f"Length {ts(job.duration)}. TEXT = read off the screen, SEEN = Claude's notes from looking at the frames.", ""]
+    lines = [f"# Timeline: {Path(job.src).name}", "", f"Length {ts(job.duration)}. TEXT = read off the screen, CAMERA = how the view moves (measured), SEEN = Claude's notes from looking at the frames.", ""]
     post = jload(job.p("post.json"))
     if post: lines += ["## Post details", *[f"- {k}: {v}" for k, v in post.items() if v and k != "other_videos"], ""]
     todo = look_closer(job)
@@ -1122,12 +1215,15 @@ def cmd_frame(a):
     for n in ns:
         im = Image.open(tmp / f"f{n:07d}.png"); suffix = ""
         if a.crop:
-            x, y, w, h = (float(v) for v in a.crop.split(",")); W, H = im.size
-            im = im.crop((int(x * W), int(y * H), int((x + w) * W), int((y + h) * H))); suffix = "_crop"
+            im = cut_out(im, a.crop); suffix = "_crop"
             k = max(1, min(6, 1400 // max(im.size)))
             if k > 1: im = im.resize((im.width * k, im.height * k), Image.LANCZOS)
         o = d / f"f{n:07d}{suffix}.png"; im.save(o); print(f"{o.resolve()}  time {ts(fr[n]['t'])}  frame {n}")
     shutil.rmtree(tmp)
+
+def cut_out(im, crop):
+    x, y, w, h = (float(v) for v in crop.split(",")); W, H = im.size
+    return im.crop((int(x * W), int(y * H), int(min(1, x + w) * W), int(min(1, y + h) * H)))
 
 def cmd_strip(a):
     job = Job(a.dir); fr = job.frames(); d = job.p("zoom"); d.mkdir(exist_ok=True); s, e = parse_t(a.start), parse_t(a.end)
@@ -1136,9 +1232,13 @@ def cmd_strip(a):
         if s - 1e-4 <= f["t"] <= e + 1e-4 and (not a.fps or f["t"] - last >= 1 / a.fps - 1e-4): ns.append(f["n"]); last = f["t"]
     if not ns: die("no frames in that range")
     tmp = d / "new"; shutil.rmtree(tmp, ignore_errors=True); tmp.mkdir(); extract(job, ns, tmp, "jpg")
-    asp = job.video["width"] / job.video["height"]; w, cols, _ = grid(min(a.per_sheet, len(ns)), asp); h = round(w / asp)
+    asp = job.video["width"] / job.video["height"]; zoom = ""
+    if a.crop:
+        for p in tmp.iterdir(): im = cut_out(Image.open(p), a.crop); asp = im.width / im.height; im.save(p, quality=95)
+        zoom = "_" + a.crop.replace(",", "-")
+    w, cols, _ = grid(min(a.per_sheet, len(ns)), asp); h = round(w / asp)
     for k in range(0, len(ns), a.per_sheet):
-        o = d / f"strip_{ns[k]:07d}-{ns[min(k + a.per_sheet, len(ns)) - 1]:07d}.jpg"
+        o = d / f"strip_{ns[k]:07d}-{ns[min(k + a.per_sheet, len(ns)) - 1]:07d}{zoom}.jpg"
         draw_sheet([(tmp / f"f{n:07d}.jpg", f"{ts(fr[n]['t'])} #{n}", fr[n]["cut"]) for n in ns[k:k + a.per_sheet]], cols, w, h, o); print(o.resolve())
     shutil.rmtree(tmp); print(f"{len(ns)} frames" + ("" if a.fps else " (every frame in the range)"))
 
@@ -1172,7 +1272,7 @@ def main():
     p = add("run", cmd_run, "analyse a video file or link (re-running resumes)"); p.add_argument("video"); p.add_argument("-o", "--out")
     p.add_argument("--res", type=int, default=1080, help="for links: preferred picture size"); p.add_argument("--force", action="store_true")
     p = add("frame", cmd_frame, "exact full-resolution frame(s)"); p.add_argument("dir"); p.add_argument("at", nargs="+", help="time (75.2, 1:15.2) or #frame"); p.add_argument("--crop", help="x,y,w,h as fractions 0-1; small areas are enlarged")
-    p = add("strip", cmd_strip, "contact sheets of a time range, every frame unless --fps"); p.add_argument("dir"); p.add_argument("start"); p.add_argument("end"); p.add_argument("--fps", type=float); p.add_argument("--per-sheet", type=int, default=20)
+    p = add("strip", cmd_strip, "contact sheets of a time range, every frame unless --fps"); p.add_argument("dir"); p.add_argument("start"); p.add_argument("end"); p.add_argument("--crop", help="x,y,width,height as fractions: enlarge one part, e.g. the hands"); p.add_argument("--fps", type=float); p.add_argument("--per-sheet", type=int, default=20)
     p = add("listen", cmd_listen, "second pass over a stretch of audio"); p.add_argument("dir"); p.add_argument("start"); p.add_argument("end"); p.add_argument("--track", type=int, default=1)
     p = add("seen", cmd_seen, "record what a contact sheet shows"); p.add_argument("dir"); p.add_argument("sheet", help="a sheet name, or: all"); p.add_argument("notes")
     p = add("status", cmd_status, "print the coverage report"); p.add_argument("dir")
