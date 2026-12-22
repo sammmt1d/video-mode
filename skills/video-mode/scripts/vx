@@ -3,5 +3,5 @@
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export VIDEO_MODE_HOME="${VIDEO_MODE_HOME:-$HOME/.cache/video-mode}"
-if [ ! -f "$VIDEO_MODE_HOME/ready-v1" ]; then bash "$here/setup.sh" >&2; fi
+if [ ! -f "$VIDEO_MODE_HOME/ready-v2" ]; then bash "$here/setup.sh" >&2; fi
 exec "$VIDEO_MODE_HOME/venv/bin/python" -I "$here/vx.py" "$@"

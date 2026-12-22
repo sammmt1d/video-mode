@@ -22,7 +22,7 @@ def save(name, truth, frames=None, size=None, fps=30, audio=None, crf=23):
     if frames:
         p = subprocess.Popen(["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{size[0]}x{size[1]}", "-r", str(fps), "-i", "-", *inp,
                               "-c:v", "libx264", "-preset", "veryfast", "-crf", str(crf), "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k", str(out)], stdin=subprocess.PIPE)
-        for f in frames: p.stdin.write(np.asarray(f).tobytes())
+        for f in frames: p.stdin.write(np.ascontiguousarray(f).tobytes())
         p.stdin.close(); p.wait()
     else: subprocess.run(["ffmpeg", "-y", "-v", "error", *inp, "-c:a", "aac", "-b:a", "128k", str(out)], check=True)
     if audio is not None: wav.unlink()
@@ -163,6 +163,84 @@ def sounds(held=False):
         x += [y, np.random.default_rng(len(ev)).normal(0, 2e-4, SR).astype(np.float32)]; ev.append(dict(start=round(t, 3), end=round(t + len(y) / SR, 3), label=s["label"])); t += len(y) / SR + 1
     save("sounds" + ("_held" if held else ""), dict(sounds=ev), audio=np.concatenate(x))
 
+# ---------- everything together ----------
+MIX = {5: (720, 1280, 30), 15: (1080, 1920, 60), 30: (1920, 1080, 24), 60: (1080, 1920, 30), 90: (1280, 720, 25), 120: (640, 480, 30), 180: (1920, 1080, 30)}
+A, Z = "RED BLUE GREEN SILVER HIDDEN SECRET LUCKY FINAL BONUS NORTH SOUTH QUIET RAPID GOLDEN PAPER WINTER".split(), "FALCON BRIDGE TICKET GARDEN ROCKET HARBOR CANDLE MIRROR LADDER ENGINE PLANET BASKET TUNNEL MARKET".split()
+
+def mix(dur, seed):
+    """A clip of `dur` seconds: cuts between real film and moving textures, hand-held shake, spoken lines with captions, everyday
+    sounds, and randomly planted brief, small, fast and subtle things. Everything is drawn from `seed`."""
+    r, w0 = random.Random(seed * 1000 + dur), 0; w, h, fps = MIX[dur]; N = dur * fps; short = min(w, h); ev = []
+    # shots
+    cuts = [0]
+    while cuts[-1] < N - 3 * fps: cuts.append(cuts[-1] + int(r.uniform(2, 9) * fps))
+    cuts = [c for c in cuts if c < N - fps] + [N]; shots = []
+    for i, (a, b) in enumerate(zip(cuts, cuts[1:])): shots.append(dict(a=a, b=b, film=r.random() < .5, at=r.uniform(20, 520 - (b - a) / fps), tex=r.randrange(10 ** 6), sp=r.uniform(.3, 3), ph=r.uniform(0, 6), shake=r.uniform(0, .004)))
+    # sound: spoken lines and everyday noises, one after another, over a faint room tone
+    pool = [u for u in MAN["libri"]] + [u for v in MAN["accents"].values() for u in v[3:]]; r.shuffle(pool); noises = MAN["esc"][:]; r.shuffle(noises)
+    y = norm(pink(dur * SR, seed + dur), -58); t, sp, snd = .4, [], []
+    while t < dur - 1.2:
+        if r.random() < .7 and pool:
+            u = pool.pop(); x = norm(pcm(u["file"]), r.uniform(-30, -20))
+            if t + len(x) / SR > dur - .3:
+                if len(pool) == 0 or dur - t < 3: break
+                continue
+            sp.append(dict(start=round(t, 3), end=round(t + len(x) / SR, 3), text=u["text"], speaker=str(u.get("speaker") or u["file"])))
+        else:
+            u = noises.pop(); x = pcm(u["file"])[:int(2.5 * SR)]; on = np.flatnonzero(np.abs(x) > .1 * np.abs(x).max()); x = np.clip(norm(x[on[0]:], -26), -1, 1); x = x[:max(0, int((dur - .1 - t) * SR))]
+            if len(x) < SR // 2: break
+            snd.append(dict(start=round(t, 3), end=round(t + len(x) / SR, 3), label=u["label"]))
+        i = int(t * SR); y[i:i + len(x)] += x; t += len(x) / SR + r.uniform(.3, .9)
+    # planted things: never two in the same place at the same time
+    busy = []
+    def spot(a, n, bw, bh, lo=.12, hi=.72):
+        for _ in range(60):
+            x, y_ = r.randint(int(.03 * w), max(int(.03 * w), int(.96 * w - bw))), r.randint(int(lo * h), int(hi * h))
+            if not any(p <= a + n + fps // 3 and a <= q + fps // 3 and x < X1 + 10 and X0 < x + bw + 10 and y_ < Y1 + 10 and Y0 < y_ + bh + 10 for p, q, X0, Y0, X1, Y1 in busy): busy.append((a, a + n, x, y_, x + bw, y_ + bh)); return x, y_
+    def when(n):
+        s = r.choice([s for s in shots if s["b"] - s["a"] > n + 8]); return r.randint(s["a"] + 4, s["b"] - n - 4)
+    word = lambda: f"{r.choice(A)} {r.choice(Z)} {r.randint(2, 99)}"
+    for k in range(max(3, dur // 4)):
+        kind = ["overlay", "small_text", "blip", "fast", "subtle"][k % 5]
+        if kind == "overlay": n = r.choice([1, 1, 2, 3, 4]); sz = round(short * r.uniform(.045, .07)); txt = word(); bw = int(F(sz).getlength(txt)); a = when(n); p = spot(a, n, bw, sz * 1.3); e = dict(text=txt, size=sz)
+        elif kind == "small_text": n = round(r.uniform(.6, 1.6) * fps); sz = max(13, round(short * r.uniform(.022, .028))); txt = word().lower(); bw = int(F(sz).getlength(txt)); a = when(n); p = spot(a, n, bw, sz * 1.3); e = dict(text=txt, size=sz)
+        elif kind == "blip": n = r.randint(3, 15); sz = round(short * r.uniform(.02, .035)); a = when(n); p = spot(a, n, sz, sz); e = dict(size=sz, color=r.choice([(255, 0, 255), (0, 255, 255), (255, 230, 0), (255, 60, 30)]))
+        elif kind == "fast": n = r.randint(4, 7); sz = round(short * .09); a = when(n); p = spot(a, n, w // 3, sz); e = dict(size=sz, color=r.choice([(255, 40, 40), (40, 255, 90), (60, 120, 255)]))
+        else: n = round(r.uniform(.8, 2) * fps); sz = round(short * .05); a = when(n); p = spot(a, n, sz, sz); e = dict(size=sz, color=None)
+        if p: ev.append(dict(kind=kind, a=a, b=a + n - 1, xy=p, **e))
+    # captions follow the voice, three or four words at a time
+    for u in sp:
+        ws = u["text"].split(); g = [ws[i:i + 4] for i in range(0, len(ws), 4)]; t = u["start"]
+        for q in g:
+            d = (u["end"] - u["start"]) * len(q) / len(ws); a, b = round(t * fps), round((t + d) * fps) - 1; t += d; txt = " ".join(q); sz = round(short * .05)
+            while F(sz).getlength(txt) > .92 * w: sz -= 1
+            if b - a > fps // 5 and b < N: ev.append(dict(kind="caption", a=a, b=b, text=txt, size=sz, xy=(int((w - F(sz).getlength(txt)) / 2), int(.82 * h))))
+    ev.sort(key=lambda e: e["a"]); cap = cv2.VideoCapture(str(D / "film/duck.mp4")); at = {}
+    for e in ev:
+        for n in range(e["a"], e["b"] + 1): at.setdefault(n, []).append(e)
+    def gen():
+        for s in shots:
+            if s["film"]: cap.set(cv2.CAP_PROP_POS_MSEC, s["at"] * 1000); last, have = None, -1; k = max(w / 660, h / 440) * 1.03
+            else: big = texture(int(w * 1.25), int(h * 1.25), s["tex"], 5)
+            for n in range(s["a"], s["b"]):
+                q = n - s["a"]; jx, jy = s["shake"] * short * np.sin(q * .9 + s["ph"]), s["shake"] * short * np.cos(q * .63)
+                if s["film"]:
+                    while have < int(q / fps * 29.97): ok, f = cap.read(); last = f[20:460, 30:690] if ok else last; have += 1
+                    c = np.float32([[k, 0, w / 2 - 330 * k + jx], [0, k, h / 2 - 220 * k + jy]]); im = cv2.warpAffine(last, c, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)[:, :, ::-1]
+                else: x = int(.125 * w * (1 + .9 * np.sin(q * s["sp"] / fps + s["ph"])) + jx); y_ = int(.125 * h * (1 + .9 * np.cos(q * s["sp"] / fps * .7)) + jy); im = big[y_:y_ + h, x:x + w]
+                if n not in at: yield im; continue
+                im = Image.fromarray(np.ascontiguousarray(im)); d = ImageDraw.Draw(im)
+                for e in at[n]:
+                    x, y_, z = *e["xy"], e["size"]; i = n - e["a"]
+                    if e["kind"] == "overlay": b = d.textbbox((x, y_), e["text"], font=F(z)); d.rectangle((b[0] - 12, b[1] - 8, b[2] + 12, b[3] + 8), fill=(15, 15, 15)); d.text((x, y_), e["text"], font=F(z), fill=(255, 255, 255))
+                    elif "text" in e: d.text((x, y_), e["text"], font=F(z), fill=(255, 255, 255), stroke_width=max(1, z // 14), stroke_fill=(0, 0, 0))
+                    elif e["kind"] == "blip": d.ellipse((x, y_, x + z, y_ + z), fill=e["color"])
+                    elif e["kind"] == "fast": m = i * (w // 3) // max(1, e["b"] - e["a"]); d.ellipse((x + m, y_, x + m + z, y_ + z), fill=e["color"])
+                    else: p = np.asarray(im.crop((x, y_, x + z, y_ + z))).astype(int); im.paste(Image.fromarray(np.clip(p + 45, 0, 255).astype(np.uint8)), (x, y_)); d = ImageDraw.Draw(im)
+                yield np.asarray(im)
+    save(f"mix{dur}_{seed}", dict(events=ev, cuts=cuts[1:-1], film=[[s["a"], s["b"]] for s in shots if s["film"]], speech=sp, sounds=snd, about="everything together"), gen(), (w, h), fps, y)
+
 if __name__ == "__main__":
     for n in sys.argv[1:] or "flash screen game sync speech accents meeting sounds".split():
+        if n.startswith("mix"): d_, s_ = n[3:].split("_"); mix(int(d_), int(s_)); continue
         n, _, h = n.partition(":"); globals()[n](**({"held": True} if h else {}))

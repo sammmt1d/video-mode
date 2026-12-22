@@ -3,7 +3,7 @@
 Every decoded frame gets a row in frames.csv and every second of audio is swept, so whatever is
 not represented in the output is listed in COVERAGE.md instead of being dropped silently.
 """
-import argparse, csv, difflib, hashlib, json, math, os, re, shutil, subprocess, sys, time
+import argparse, shlex, csv, difflib, hashlib, json, math, os, re, shutil, subprocess, sys, time
 from multiprocessing import get_context
 from pathlib import Path
 
@@ -63,7 +63,7 @@ class Job:
     def duration(self): return self.info["duration"]
 
     def frames(self):
-        with open(self.p("frames.csv")) as f: return [dict(n=int(r["frame"]), t=float(r["time"]), cut=int(r["cut"])) for r in csv.DictReader(f)]
+        with open(self.p("frames.csv")) as f: return [dict(n=int(r["frame"]), t=float(r["time"]), cut=int(r["cut"]), motion=float(r["motion"])) for r in csv.DictReader(f)]
 
     def vf_display(self):
         """Filters that turn a decoded frame into what a normal screen shows (HDR is tone-mapped)."""
@@ -127,7 +127,8 @@ def scan(job):
     cmd = ["ffmpeg", "-nostdin", "-y", "-v", "error", "-i", job.src,
            "-map", f"0:{v['index']}", *passthrough(), "-enc_time_base", "-1", "-f", "framehash", "-hash", "murmur3", hashf,
            "-map", f"0:{v['index']}", *passthrough(), "-vf", (disp + "," if disp else "") + f"scale={W}:{H}:flags=area", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"]
-    maps, whole, moves, prev, size = [], [], [], None, W * H * 3
+    maps, blinks, whole, moves, prev, prev2, size = [], [], [], [], None, None, W * H * 3
+    shift = lambda im, x, y: cv2.warpAffine(im, np.float32([[1, 0, x], [0, 1, y]]), (W, H), borderMode=cv2.BORDER_REPLICATE)
     small = (160, max(16, round(160 * H / W))) if W >= H else (max(16, round(160 * W / H)), 160)
     win = cv2.createHanningWindow(small, cv2.CV_32F); k = W / small[0]
     with open(job.p("decode_errors.log"), "w") as errf:
@@ -135,17 +136,20 @@ def scan(job):
         while len(buf := pr.stdout.read(size)) == size:
             im = np.frombuffer(buf, np.uint8).reshape(H, W, 3)
             g = cv2.resize(cv2.cvtColor(im, cv2.COLOR_RGB2GRAY), small, interpolation=cv2.INTER_AREA).astype(np.float32)
-            if prev is None: maps.append(np.zeros((H // BLOCK, W // BLOCK), np.uint8)); whole.append(0.0); moves.append((0.0, 0.0))
+            if prev is None: maps.append(np.zeros((H // BLOCK, W // BLOCK), np.uint8)); blinks.append(maps[-1]); whole.append(0.0); moves.append((0.0, 0.0))
             else:
                 d = block_max(cv2.absdiff(im, prev[0])); whole.append(float(d.mean())); mv = (0.0, 0.0)
                 if whole[-1] > .3:
                     (dx, dy), sure = cv2.phaseCorrelate(prev[1], g, win)
                     if sure > .15 and .15 < abs(dx) + abs(dy) < 40:
                         mv = (dx * k, dy * k)
-                        warped = cv2.warpAffine(prev[0], np.float32([[1, 0, mv[0]], [0, 1, mv[1]]]), (W, H), borderMode=cv2.BORDER_REPLICATE)
-                        d = np.minimum(d, block_max(cv2.absdiff(im, warped)))
-                maps.append(d); moves.append(mv)
-            prev = (im, g)
+                        d = np.minimum(d, block_max(cv2.absdiff(im, shift(prev[0], *mv))))
+                maps.append(d); moves.append(mv); blinks.append(np.zeros_like(d))
+                if prev2 is not None and min(whole[-1], whole[-2]) > .3 and int(np.minimum(d, maps[-2]).max()) > 16:
+                    d2 = block_max(cv2.absdiff(im, prev2[0])); m2 = (mv[0] + moves[-2][0], mv[1] + moves[-2][1])
+                    if abs(m2[0]) + abs(m2[1]) > .15: d2 = np.minimum(d2, block_max(cv2.absdiff(im, shift(prev2[0], *m2))))
+                    blinks[-2] = cv2.subtract(np.minimum(d, maps[-2]), d2)          # differs from both neighbours, which agree with each other
+            prev2 = prev; prev = (im, g)
         pr.wait()
     if not maps: die("no video frames could be decoded; see decode_errors.log")
     tb, meta = 1.0, []
@@ -154,21 +158,25 @@ def scan(job):
         elif not line.startswith("#"): c = [x.strip() for x in line.split(",")]; meta.append((int(c[2]) * tb, int(c[3]) * tb, c[5]))
     hashf.unlink()
     if len(meta) != len(maps): die(f"internal mismatch: {len(meta)} hashed frames but {len(maps)} compared")
-    return meta, np.stack(maps), np.array(whole), np.array(moves)
+    return meta, np.stack(maps), np.stack(blinks), np.array(whole), np.array(moves)
 
-def find_cuts(whole):
-    cuts = np.zeros(len(whole), bool)
+def find_cuts(whole, fps):
+    cuts, r = np.zeros(len(whole), bool), max(12, round(.4 * fps))
     for n in range(1, len(whole)):
-        near = np.concatenate([whole[max(1, n - 12):n], whole[n + 1:n + 13]])
-        cuts[n] = whole[n] > max(12.0, 3.5 * float(np.median(near)) if len(near) else 0)
+        near = np.concatenate([whole[max(1, n - r):n], whole[n + 1:n + 1 + r]])
+        if not len(near): cuts[n] = whole[n] > 12; continue
+        big = near > .25 * near.max()                   # 30 fps material in a 60 fps file repeats frames; judge against the frames that do move
+        cuts[n] = whole[n] > max(12.0, 3.5 * float(np.median(near[big] if big.mean() > .3 else near)))
     return cuts
 
-def find_events(maps, cuts, fps):
+def find_events(maps, blinks, cuts, whole, fps):
     """Regions that change far more abruptly than they do just before and after: pop-ups, flashes, vanishing
     or fast-moving things, switches. Steady motion raises the baseline and is ignored here."""
     T, h, w = maps.shape; k = max(1, round(fps / 30)); live, done = [], []
     floor = float(np.clip(5 + 5 * np.percentile(maps[:: max(1, T // 400)], 75), 5, 16))      # clean screen recordings allow a much finer threshold
     pad = np.concatenate([maps[:1]] * (9 * k) + [maps] + [maps[-1:]] * (9 * k))
+    lively = np.array([whole[max(0, n - 6):n + 7].max() for n in range(T)]); repeats = float((whole < .2 * lively).mean()) if T > 1 else 0
+    if repeats > .12: pad = np.maximum(pad, np.concatenate([pad[:1], pad[:-1]]))            # uneven repeats: compare with the livelier of two neighbours
     for c in range(0, T, 600):
         n = np.arange(c, min(T, c + 600)); at = lambda sign: np.sort(np.stack([pad[n + 9 * k + sign * o * k] for o in (2, 3, 5, 7, 9)]), axis=0)[2]
         base = np.maximum(at(-1), at(1)).astype(np.float32); cur = maps[n].astype(np.float32); hot = (cur > floor) & (cur > 2.5 * base + .4 * floor)
@@ -178,56 +186,97 @@ def find_events(maps, cuts, fps):
                 m = (lab == q) & hot[i]; area, peak = int(m.sum()), float((cur[i] - base[i])[m].max())
                 if peak < 1.4 * floor and area < 3: continue
                 x, y, bw, bh = st[q][:4]; b = [int(x), int(y), int(x + bw), int(y + bh)]
-                e = next((e for e in live if t - e["b"] <= 2 * k and e["box"][0] - 3 <= b[2] and b[0] - 3 <= e["box"][2] and e["box"][1] - 3 <= b[3] and b[1] - 3 <= e["box"][3]), None)
-                if e and not (t - e["b"] == 1 and e["a"] == e["b"] and e["area"] and overlap(e["box"], b) > .6):      # on then off = one brief thing, kept as two edges
-                    e["b"] = t; e["box"] = [min(e["box"][0], b[0]), min(e["box"][1], b[1]), max(e["box"][2], b[2]), max(e["box"][3], b[3])]; e["peak"] = max(e["peak"], peak); e["area"] = max(e["area"], area); e["n"] += 1
-                else: live.append(dict(a=t, b=t, box=b, peak=peak, area=area, n=1))
+                def joins(e):                           # the same thing one moment later: close by, of similar size, and not growing into half the picture
+                    l = e["last"]
+                    if t - e["b"] > 2 * k or not (l[0] - 3 <= b[2] and b[0] - 3 <= l[2] and l[1] - 3 <= b[3] and b[1] - 3 <= l[3]): return False
+                    if t - e["b"] == 1 and e["a"] == e["b"] and overlap(e["box"], b) > .6: return False      # on, then off: one brief thing, kept as its two edges
+                    B = e["box"]; grown = (max(B[2], b[2]) - min(B[0], b[0])) * (max(B[3], b[3]) - min(B[1], b[1])); A = lambda r: (r[2] - r[0]) * (r[3] - r[1])
+                    return max(A(l), A(b)) < 6 * min(A(l), A(b)) and grown < max(.3 * h * w, 1.5 * A(B))
+                e = next((e for e in live if joins(e)), None); power = 2 * peak * area ** .25
+                if e:
+                    e["b"] = t; e["last"] = b; e["box"] = [min(e["box"][0], b[0]), min(e["box"][1], b[1]), max(e["box"][2], b[2]), max(e["box"][3], b[3])]; e["n"] += 1
+                    if power > e["power"]: e["power"], e["at"] = power, t
+                else: live.append(dict(a=t, b=t, box=b, last=b, power=power, at=t, n=1))
             done += [e for e in live if t - e["b"] > 2 * k]; live = [e for e in live if t - e["b"] <= 2 * k]
-    ev = sorted(done + live, key=lambda e: e["a"])
+    ev = done + live
+    for t in np.flatnonzero((blinks > 16).any(axis=(1, 2))):      # things there for a single frame, found even inside constant movement
+        t = int(t); hot = blinks[t] > 16; cnt, lab, st, _ = cv2.connectedComponentsWithStats(cv2.dilate(hot.astype(np.uint8), np.ones((3, 3), np.uint8)))
+        for q in range(1, cnt):
+            m = (lab == q) & hot; area, peak = int(m.sum()), float(blinks[t][m].max())
+            if t + 1 >= T or cuts[t + 1] and cuts[t] or area < 2 or peak < 22: continue
+            x, y, bw, bh = st[q][:4]; b = [int(x), int(y), int(x + bw), int(y + bh)]
+            if any(e["a"] == t and e["b"] == t and overlap(e["box"], b) > .7 and area_(e["box"]) < 2.5 * area_(b) for e in ev): continue
+            ev.append(dict(a=t, b=t, box=b, last=b, power=2 * peak * area ** .25, at=t, n=1, off=t + 1, blink=True))
+    ev.sort(key=lambda e: e["a"])
     # pair an appearance with the matching disappearance
     for i, e in enumerate(ev):
+        if "blink" in e: continue
         lim = next((int(c) for c in np.flatnonzero(cuts[e["b"] + 1:e["b"] + 1 + int(4 * fps)]) + e["b"] + 1), None)
         for f in ev[i + 1:]:
             if f["a"] - e["b"] > 4 * fps or (lim and f["a"] >= lim): break
-            if "was" not in f and overlap(e["box"], f["box"]) > .45: e["off"] = f["a"]; f["was"] = i; break
+            if "was" not in f and "blink" not in f and overlap(e["box"], f["box"]) > .45: e["off"] = f["a"]; e["to"] = ev.index(f); f["was"] = i; break
         if "off" not in e and lim and lim - e["b"] < 2 * fps: e["off"] = lim
     return ev
+
+def area_(r): return max(1, (r[2] - r[0]) * (r[3] - r[1]))
 
 def overlap(a, b):
     i = max(0, min(a[2], b[2]) - max(a[0], b[0])) * max(0, min(a[3], b[3]) - max(a[1], b[1])); A = lambda r: max(1, (r[2] - r[0]) * (r[3] - r[1]))
     return i / min(A(a), A(b))
 
+def choose_frames(whole, times, cuts, want):
+    """Whole frames to look at: every shot's first and last frame, the rest spread half by time and half by how much changes.
+    And frames to read text from: never more than .4 s apart while anything changes."""
+    T = len(times); must = {0, T - 1} | {int(n) for n in np.flatnonzero(cuts)} | {int(n) - 1 for n in np.flatnonzero(cuts)}
+    change = np.minimum(whole, 14); gap = np.diff(times, prepend=times[0]); way = np.cumsum(change / max(1e-6, change.sum()) + gap / max(1e-6, gap.sum()))
+    picks = sorted({min(p, T - 1) for p in must | {int(np.searchsorted(way, x)) for x in np.linspace(0, way[-1], max(8, want - len(must)), endpoint=False)}}); P, read = set(picks), []
+    for n in range(T):
+        if not read or n in P and times[n] - times[read[-1]] > .2 or cuts[n] or times[n] - times[read[-1]] >= .4 and whole[read[-1] + 1:n + 1].sum() > .5: read.append(n)
+    return picks, read
+
+def rank_events(ev, cuts, fps, T, size):
+    """Decide which frames show each sudden change, and how much it stands out from others around it (dust on old film,
+    falling snow or sparks are common where they occur, so each one ranks low there)."""
+    C = np.flatnonzero(cuts); A, P, S = (np.array([f(e) for e in ev]) if ev else np.zeros(0) for f in (lambda e: e["a"], lambda e: e["power"], lambda e: int(np.searchsorted(C, e["a"], "right"))))
+    for i, e in enumerate(ev):
+        hold = max(1, round(fps / 15)); stop = e.get("off", T) - 1; c = np.flatnonzero(cuts[e["b"] + 1:e["b"] + 2 + hold]); stop = min(stop, e["b"] + int(c[0]) if len(c) else T - 1)
+        settled = min(e["b"] + hold, stop, T - 1); long = e["b"] - e["a"] >= 3
+        e["show"] = sorted({e["a"], e["at"], settled}) if long else sorted({e["a"], settled}) if e["b"] > e["a"] else [settled] if "off" in e else [max(0, e["a"] - 1), settled]
+        if long and e["b"] - e["a"] > fps: e["show"] = sorted({*e["show"], *range(e["a"], e["b"], max(1, round((e["b"] - e["a"]) / 5)))})
+        o = P[(np.abs(A - e["a"]) < 1.5 * fps) & (S == S[i]) & (np.arange(len(ev)) != i)]
+        e["rank"] = e["power"] / (15 + (float(np.percentile(o, 60)) * min(1, len(o) / 20) if len(o) > 5 else 0)) * (.4 if "was" in e else 1)
+        if "off" in e and "to" in e:                    # it came, stayed a few frames and left the same spot: a real thing, not dust
+            f = ev[e["to"]]; B, F = e["box"], f["box"]; same = overlap(B, F) * min(area_(B), area_(F)) / max(area_(B), area_(F)) * min(e["power"], f["power"]) / max(e["power"], f["power"])
+            if e["off"] - e["a"] >= max(2, round(fps / 12)): e["rank"] *= 1 + 2 * same
+        e["norm"] = [round(e["box"][0] / size[0], 4), round(e["box"][1] / size[1], 4), round(e["box"][2] / size[0], 4), round(e["box"][3] / size[1], 4)]
+
+def pick_closeups(ev, room, whole):
+    """The changes worth an enlarged picture, strongest first, within `room` tiles."""
+    out, used = [], 0
+    for e in sorted(ev, key=lambda e: -e["rank"]):
+        if e["rank"] < .8: break
+        N = (e["norm"][2] - e["norm"][0]) * (e["norm"][3] - e["norm"][1])
+        def shown(n): return any(n in o["show"] and covers(o["norm"], e["norm"]) > .8 and (o["norm"][2] - o["norm"][0]) * (o["norm"][3] - o["norm"][1]) < 4 * N for o in out)
+        new = [n for n in e["show"] if not shown(n)]
+        if e["at"] not in new and e["show"][-1] not in new: continue
+        if used + len(new) <= max(20, room): e["show"] = new; out.append(e); used += len(new)
+    return out
+
 def stage_frames(job, a):
     if not job.video: return
-    t0 = time.time(); meta, maps, whole, moves = scan(job); T = len(meta); times = np.array([m[0] for m in meta])
+    t0 = time.time(); meta, maps, blinks, whole, moves = scan(job); T = len(meta); times = np.array([m[0] for m in meta])
     end = meta[-1][0] + (meta[-1][1] or (times[-1] - times[0]) / max(1, T - 1)); fps = (T - 1) / max(1e-6, times[-1] - times[0]) if T > 1 else 30
-    cuts = find_cuts(whole); ev = find_events(maps, cuts, fps); gh, gw = maps.shape[1:]
-    # Whole frames: every shot's first and last frame, the rest spread by how much the picture changes, not by the clock.
-    must = {0, T - 1} | {int(n) for n in np.flatnonzero(cuts)} | {int(n) - 1 for n in np.flatnonzero(cuts)}
-    want = look_budget(end); pace = np.minimum(whole, 14) + np.diff(times, prepend=times[0]) * 1.2; way = np.cumsum(pace)
-    free = max(8, want - len(must)); picks = set(must) | {int(np.searchsorted(way, x)) for x in np.linspace(0, way[-1], free, endpoint=False)}
-    picks = sorted(min(p, T - 1) for p in picks)
-    # Moments: what each abrupt local change looked like.
-    nxt = lambda e: e.get("off") or T
-    for i, e in enumerate(ev):
-        hold = max(1, round(fps / 15)); stop = nxt(e) - 1; cutn = np.flatnonzero(cuts[e["b"] + 1:e["b"] + 2 + hold]); stop = min(stop, e["b"] + int(cutn[0]) if len(cutn) else T - 1)
-        settled = min(e["b"] + hold, stop, T - 1); long = e["b"] - e["a"] >= 3
-        e["show"] = sorted({e["a"], (e["a"] + e["b"]) // 2, settled}) if long else sorted({e["a"], settled}) if e["b"] > e["a"] else [settled] if "off" in e else [max(0, e["a"] - 1), settled]
-        if long and e["b"] - e["a"] > fps: e["show"] = sorted({*e["show"], *range(e["a"], e["b"], max(1, round(fps / 2)))})[:8]
-        e["rank"] = e["peak"] * math.sqrt(e["area"]); e["norm"] = [round(e["box"][0] / gw, 4), round(e["box"][1] / gh, 4), round(e["box"][2] / gw, 4), round(e["box"][3] / gh, 4)]
-        e["time"] = round(float(times[e["a"]]), 4); e["gone"] = round(float(times[e["off"]]), 4) if e.get("off", T) < T else None
-    for e in ev: e["rank"] *= .4 if "was" in e else 1
-    real = ev
-    keep = sorted(set(picks) | {n for e in real for n in e["show"]})
-    if len(keep) > 5 * want:                          # a storm of tiny changes: keep the strongest
-        real = sorted(real, key=lambda e: -e["rank"])[:2 * want]; keep = sorted(set(picks) | {n for e in real for n in e["show"]})
+    cuts = find_cuts(whole, fps); ev = find_events(maps, blinks, cuts, whole, fps); gh, gw = maps.shape[1:]
+    want = look_budget(end); picks, read = choose_frames(whole, times, cuts, want); rank_events(ev, cuts, fps, T, (gw, gh))
+    for e in ev: e["time"] = round(float(times[e["a"]]), 4); e["gone"] = round(float(times[e["off"]]), 4) if e.get("off", T) < T else None
+    real = sorted(ev, key=lambda e: -e["rank"])[:4 * want]; keep = sorted(set(picks) | set(read) | {n for e in real for n in e["show"]})
     shutil.rmtree(job.p("keep"), ignore_errors=True); job.p("keep").mkdir(); extract(job, keep, job.p("keep"), "jpg")
     with open(job.p("frames.csv"), "w", newline="") as f:
-        w = csv.writer(f); w.writerow("frame time hash cut change camera_x camera_y busiest_region".split())
-        for i, (t, _, h) in enumerate(meta): w.writerow([i, f"{t:.6f}", h, int(cuts[i]), f"{whole[i]:.2f}", f"{moves[i][0]:.1f}", f"{moves[i][1]:.1f}", int(maps[i].max())])
+        w = csv.writer(f); w.writerow("frame time hash cut change camera_x camera_y busiest_region motion".split())
+        for i, (t, _, h) in enumerate(meta): w.writerow([i, f"{t:.6f}", h, int(cuts[i]), f"{whole[i]:.2f}", f"{moves[i][0]:.1f}", f"{moves[i][1]:.1f}", int(maps[i].max()), f"{maps[i].mean():.2f}"])
     chosen = {id(e) for e in real}
-    jsave(job.p("moments.json"), [dict(id=i, time=e["time"], first=e["a"], last=e["b"], gone=e["gone"], gone_frame=e.get("off"), box=e["norm"], strength=round(e["rank"], 1), show=e["show"], undo_of=e.get("was"), kept=id(e) in chosen) for i, e in enumerate(ev)])
-    jsave(job.p("frames.json"), dict(decoded=T, packets=job.video["packets"], unique=len({m[2] for m in meta}), whole=picks, kept=len(keep), cuts=int(cuts.sum()), moments=len(ev), moments_kept=len(real), end=end, fps=round(fps, 3),
+    jsave(job.p("moments.json"), [dict(id=i, time=e["time"], first=e["a"], last=e["b"], gone=e["gone"], gone_frame=e.get("off"), box=e["norm"], strength=round(e["rank"], 2), show=e["show"], at=e["at"], undo_of=e.get("was"), kept=id(e) in chosen) for i, e in enumerate(ev)])
+    jsave(job.p("frames.json"), dict(decoded=T, packets=job.video["packets"], unique=len({m[2] for m in meta}), whole=picks, read=read, kept=len(keep), cuts=int(cuts.sum()), moments=len(ev), moments_kept=len(real), end=end, fps=round(fps, 3),
                                      decode_errors=sum(1 for _ in open(job.p("decode_errors.log")))))
     log(f"  {T} frames checked in {time.time() - t0:.1f}s: {int(cuts.sum())} cuts, {len(real)} sudden changes, {len(keep)} frames kept")
 
@@ -323,10 +372,8 @@ def stage_sheets(job, a):
         shown = seen & set(m["show"]) if m["last"] > m["first"] else [n for n in whole if m["first"] <= n < (m["gone_frame"] or m["last"] + max(2, fi["fps"]))]
         if shown and big >= 70: continue
         if any(L["score"] > .93 and L["frames"][0] <= m["show"][-1] <= L["frames"][1] and covers(b, L["box"]) > .5 and covers([L["box"][0] - .04, L["box"][1] - .03, L["box"][2] + .04, L["box"][3] + .03], b) > .6 for L in lines): read += 1; continue
-        extra.append(m)
-    cap = max(20, len(whole)); left = sorted(extra, key=lambda m: -m["strength"]); pick, used = [], 0
-    for m in left:
-        if used + len(m["show"]) <= cap: pick.append(m); used += len(m["show"])
+        extra.append(dict(m, rank=m["strength"], norm=m["box"]))
+    pick = pick_closeups(extra, len(whole), whole)
     items = []
     for m in sorted(pick, key=lambda m: m["first"]):
         dur = (m["gone_frame"] - m["first"]) if m["gone_frame"] else None
@@ -335,7 +382,7 @@ def stage_sheets(job, a):
             items.append(((lambda n=n, m=m: close_up(frame_at(job, n), m["box"])), f"{ts(times[n])}{note} m{m['id']}", dur is not None and dur <= 6, n, m["box"]))
     if items: lay(items, "closeups", 30, 1.25)
     jsave(job.p("sheets.json"), index); jsave(job.p("views.json"), views)
-    fi.update(whole_shown=len(whole), closeups=len(items), moments_not_pictured=len(extra) - len(pick), moments_read=read); jsave(job.p("frames.json"), fi)
+    fi.update(whole_shown=len(whole), closeups=len(items), moments_not_pictured=sum(m["strength"] >= .8 for m in extra) - len(pick), moments_read=read); jsave(job.p("frames.json"), fi)
     if job.p("review.json").exists(): job.p("review.json").unlink()     # notes belong to the sheets they were made from
     log(f"  {len(index)} sheet(s): {len(whole)} whole frames, {len(items)} close-ups")
 
@@ -390,28 +437,156 @@ def to_mono(x):
         return np.ascontiguousarray(x[:, i]), f"channels cancel when mixed; used channel {i + 1}"
     return np.ascontiguousarray(m), None
 
-def threads(): return max(1, os.cpu_count() or 1)
+SHARE = 1.0
+def threads(): return max(1, round((os.cpu_count() or 1) * SHARE))
 
-def recognizer(lang=""):
-    import sherpa_onnx as so
-    d = MODELS / "sherpa-onnx-whisper-turbo"
-    if not d.exists(): return None
-    return so.OfflineRecognizer.from_whisper(str(d / "turbo-encoder.int8.onnx"), str(d / "turbo-decoder.int8.onnx"), str(d / "turbo-tokens.txt"),
-                                             language=lang, num_threads=threads(), enable_segment_timestamps=True)
+class Listener:
+    """English speech engine. Any single pass can silently skip a sentence depending on where the sound is cut, so everything is
+    heard twice with different cuts, disagreements are heard a third time, and voices without words are heard again."""
+    def __init__(self):
+        import sherpa_onnx as so
+        d = MODELS / "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8"; f = lambda n: str(d / n)
+        self.rec = so.OfflineRecognizer.from_transducer(f("encoder.int8.onnx"), f("decoder.int8.onnx"), f("joiner.int8.onnx"), f("tokens.txt"), num_threads=threads(), model_type="nemo_transducer")
+        self.sep = None; self.seconds = 0.0
 
-def transcribe(rec, x, s, e):
-    """Text for samples between s and e seconds, as [(start, end, text)], plus the detected language."""
-    pad = 0.2; a, b = max(0, int((s - pad) * SR)), min(len(x), int((e + pad) * SR))
-    st = rec.create_stream(); st.set_option("max_tokens_per_second", "25"); st.accept_waveform(SR, np.concatenate([x[a:b], np.zeros(SR // 2, np.float32)])); rec.decode_stream(st)
-    r = st.result; off = a / SR
-    segs = [(off + t, off + t + d, x_.strip()) for t, d, x_ in zip(r.segment_timestamps, r.segment_durations, r.segment_texts)] if getattr(r, "segment_texts", None) else []
-    segs = [(max(s - pad, p), min(e + pad, q), t) for p, q, t in segs if t]
-    return (segs or ([(s, e, r.text.strip())] if r.text.strip() else [])), r.lang.strip("<|>")
+    def words(self, x, s, e):
+        """[word, start, end, confidence] heard between s and e seconds. Confidence is the weakest log-probability in the word."""
+        a, b = max(0, int(s * SR)), min(len(x), int(e * SR))
+        if b - a < SR // 10: return []
+        st = self.rec.create_stream(); st.accept_waveform(SR, np.concatenate([x[a:b], np.zeros(SR // 4, np.float32)])); self.rec.decode_stream(st); r = st.result; out = []; self.seconds += (b - a) / SR
+        for t, u, p, d in zip(r.tokens, r.timestamps, r.ys_log_probs, r.durations):
+            u += a / SR
+            if t.startswith(" ") or not out: out.append([t.strip(), u, u + d, p])
+            else: w = out[-1]; w[0] += t; w[2] = u + d; w[3] = min(w[3], p)
+        for w in out: w[2] = min(w[2], w[1] + .2 + .085 * len(w[0]))         # the engine stretches a phrase's last word over the silence after it
+        return [w for w in out if w[0]]
+
+    def split(self, x, s, e):
+        """Two voices talking at once, pulled apart; each comes back at the loudness it has in the mixture."""
+        if self.sep is None:
+            import onnxruntime as ort
+            o = ort.SessionOptions(); o.intra_op_num_threads = threads(); self.sep = ort.InferenceSession(str(MODELS / "convtasnet_sepnoisy_16k.onnx"), o)
+        c = x[int(s * SR):int(e * SR)]; k = .1 / (float(np.sqrt(np.mean(c ** 2))) + 1e-6); out = []
+        for v in self.sep.run(None, {"mixture": (c * k)[None].astype(np.float32)})[0][0]:
+            v = v[:len(c)]; c_ = c[:len(v)]; out.append((v * float(np.dot(v, c_) / (np.dot(v, v) + 1e-9))).astype(np.float32))
+        return out
+
+bare = lambda w: re.sub(r"[^\w']", "", w.lower())
+
+def quiet_cuts(x, size):
+    """Pieces of about `size` seconds, cut at the quietest points."""
+    e = np.convolve(x ** 2, np.ones(4800, np.float32) / 4800, "same"); out, a = [], 0
+    while len(x) - a > size * SR * 1.3:
+        lo, hi = int(a + size * SR * .7), int(a + size * SR * 1.3); c = lo + int(np.argmin(e[lo:hi])); out.append((a / SR, c / SR)); a = c
+    return out + [(a / SR, len(x) / SR)]
+
+def reconcile(A, B, again):
+    """Join two hearings of the same sound. `again(start, end)` listens once more where they differ."""
+    out, sure = [], lambda ws: sum(w[3] for w in ws) / len(ws)
+    for op, a, b, c, d in difflib.SequenceMatcher(None, [bare(w[0]) for w in A], [bare(w[0]) for w in B], autojunk=False).get_opcodes():
+        X, Y = A[a:b], B[c:d]
+        if op == "equal": out += [[*x[:3], max(x[3], y[3]), False] for x, y in zip(X, Y)]; continue
+        Z = X + Y; third = again(min(w[1] for w in Z), max(w[2] for w in Z)); T = [bare(w[0]) for w in third]
+        def backed(ws):                                 # which of these words the third hearing also has, at about the same time
+            hit = set()
+            for m in difflib.SequenceMatcher(None, [bare(w[0]) for w in ws], T, autojunk=False).get_matching_blocks(): hit |= {m.a + k for k in range(m.size) if abs(ws[m.a + k][1] - third[m.b + k][1]) < .6}
+            return [k in hit for k in range(len(ws))]
+        def take(ws, ok): return [[*w, not o and w[3] < -.35] for w, o in zip(ws, ok) if o or w[3] > -1.2]
+        bx, by = backed(X), backed(Y)
+        if not X or not Y: out += take(Z, bx or by); continue
+        if X[-1][2] <= Y[0][1] - .3 or Y[-1][2] <= X[0][1] - .3: out += take(X, bx) + take(Y, by); continue      # different moments, not rivals
+        rx, ry = sum(bx) - .5 * len(X), sum(by) - .5 * len(Y); first = rx > ry if rx != ry else sure(X) >= sure(Y)
+        pick, ok = (X, bx) if first else (Y, by); out += [[*w, not o and w[3] < -.35] for w, o in zip(pick, ok)]
+    return sorted(out, key=lambda w: w[1])
+
+def overlaps(who, dur):
+    """Stretches where two people talk at once, with room around them, as [start, end]."""
+    both, win = [], []
+    for i, (s, e, a) in enumerate(who or []):
+        for p, q, b in who[i + 1:]:
+            if a != b and min(e, q) - max(s, p) > .2: both.append((max(s, p), min(e, q)))
+    for s, e in sorted(both):
+        s, e = max(0, s - 2), min(dur, e + 2)
+        if win and s <= win[-1][1] and max(e, win[-1][1]) - win[-1][0] <= 20: win[-1][1] = max(win[-1][1], e)
+        else: win.append([max(s, win[-1][1] - 2) if win else s, e])
+    return win
+
+def voice_at(who, s, e, prefer=None):
+    have = {}
+    for p, q, sp in who or []: have[sp] = have.get(sp, 0) + max(0, min(e, q + .15) - max(s, p - .15))
+    have = {k: v for k, v in have.items() if v > 0}
+    return prefer if prefer in have else max(have, key=have.get) if have else None
+
+def apart(L, x, s, e, who):
+    """Words of two people talking at once, each voice transcribed on its own."""
+    V = L.split(x, s, e); level_ = lambda v: float(np.percentile(np.sqrt(np.convolve(v ** 2, np.ones(1600, np.float32) / 1600, "same")[::800]), 90)); top = [level_(v) for v in V]; loud = lambda v, a, b: float(np.sqrt(np.mean(v[int(a * SR):max(int(b * SR), int(a * SR) + 800)] ** 2) + 1e-12)); S = []
+    for k, v in enumerate(V):
+        z = [w for p, q in quiet_cuts(v, 7) for w in L.words(v, p, q)]; ph = []
+        for w in z:
+            if w[3] < -1.5 or loud(v, w[1], w[2] + .15) < (.03 if w[3] > -.3 else .1) * loud(V[1 - k], w[1], w[2] + .15): continue
+            if ph and w[1] - ph[-1][-1][2] < .4: ph[-1].append(w)
+            else: ph.append([w])
+        S.append(ph)
+    def leak(k, g):                                     # the same phrase, more faintly, in the other voice
+        o = [w for h in S[1 - k] for w in h if g[0][1] - .5 < w[1] < g[-1][1] + .5]; same = sum(any(bare(a[0]) == bare(w[0]) and abs(a[1] - w[1]) < .35 for a in o) for w in g)
+        return same > .6 * len(g) and loud(V[k], g[0][1], g[-1][2]) < loud(V[1 - k], g[0][1], g[-1][2])
+    S = [[g for g in S[k] if not leak(k, g)] for k in (0, 1)]; out, given = [], []
+    share = lambda g: {sp: sum(max(0, min(w[2] + s, q) - max(w[1] + s, p)) for w in g for p, q, z in who if z == sp) for sp in {z for _, _, z in who}}
+    faint = {id(g) for k in (0, 1) for g in S[k] if loud(V[k], g[0][1], g[-1][2]) < .35 * top[1 - k]}
+    for g in sorted(S[0] + S[1], key=lambda g: -len(g)):     # name each phrase; two phrases at the same moment cannot be the same person
+        h = {k: v for k, v in share(g).items() if v > 0}; busy = {sp for a, b, sp in given if min(b, g[-1][2]) - max(a, g[0][1]) > .3}; h = {k: v for k, v in h.items() if k not in busy} or h
+        sp = max(h, key=h.get) if h else None; given.append((g[0][1], g[-1][2], sp)); out += [[w[0], w[1] + s, w[2] + s, w[3], w[3] < -.6, sp, id(g) in faint] for w in g]
+    return sorted(out, key=lambda w: w[1])
+
+def transcribe(L, x, regions, who):
+    """All words as [word, start, end, confidence, doubtful, speaker, faint background voice]."""
+    dur = len(x) / SR; even = None; win = overlaps(who, dur) if (MODELS / "convtasnet_sepnoisy_16k.onnx").exists() else []; past = []
+    def again(s, e):
+        if any(p + 1 <= s and e <= q - 1 for p, q in win): return []             # separated below instead
+        for p, q, W in past:
+            if p <= s - 1 and e + 1 <= q: return [w for w in W if s - 1.5 <= w[1] <= e + 1.5]
+        p, q = max(0, s - 2.2), min(dur, e + 4); W = L.words(x, p, q); past.append((p, q, W)); return W
+    A = sorted((w for s, e in regions for w in L.words(x, max(0, s - .2), e + .2)), key=lambda w: w[1]); B = [w for s, e in quiet_cuts(x, 15) for w in L.words(x, s, e)]
+    W = reconcile(A, B, again); gaps = []
+    crammed = lambda k: (r := W[max(0, k - 2):k + 3]) and len(r) > 3 and r[-1][1] - r[0][1] < .075 * len(r)
+    voiced = lambda w: any(s - .2 <= w[1] <= e + .1 for s, e in regions)
+    W = [w for k, w in enumerate(W) if not (w[4] and (crammed(k) or not voiced(w)))]        # several words in no time at all, or in silence, are an echo of the engine
+    for s, e in regions:                                # voices with no words yet: listen to just that stretch, then with quiet parts lifted
+        t = s
+        for w in [w for w in W if w[2] > s and w[1] < e] + [[0, e, e]]:
+            if w[1] - t > .9 and not any(p <= t and w[1] <= q for p, q in win): gaps.append((t, w[1]))
+            t = max(t, w[2])
+    for s, e in gaps:
+        a, b = max(0, s - .3), min(dur, e + .3); inside = lambda ws: [w for w in ws if s - .1 <= (w[1] + w[2]) / 2 <= e + .1]
+        if even is None: even = level(x)
+        W += [w for w in reconcile(inside(L.words(x, a, b)), inside(L.words(even, max(0, a - .7), min(dur, b + .7))), lambda p, q: L.words(even, a, b)) if w[3] > -1.5]
+    W.sort(key=lambda w: w[1]); last = None
+    for w in W: last = voice_at(who, w[1], w[2], last); w += [last, False]
+    for s, e in win:
+        def cut(lo, hi, edge):                          # change over at the longest pause near the edge of the stretch
+            if edge: return hi if lo else lo
+            t = [lo] + [v for w in W if w[2] > lo and w[1] < hi for v in (max(lo, w[1]), min(hi, w[2]))] + [hi]; g = max(range(0, len(t), 2), key=lambda k: t[k + 1] - t[k]); return (t[g] + t[g + 1]) / 2
+        a, b = cut(s, s + .9, s <= 0), cut(e - .9, e, e >= dur); a, b = (0 if s <= 0 else a), (dur + 1 if e >= dur else b); mid = lambda w: (w[1] + w[2]) / 2
+        z = [w for w in apart(L, x, s, e, who) if a <= mid(w) < b]
+        def known(w):                                   # the separated voices have this word already, perhaps spelled a little differently
+            return any(abs(o[1] - w[1]) < .6 and bare(o[0]) == bare(w[0]) or abs(o[1] - w[1]) < .3 and difflib.SequenceMatcher(None, bare(o[0]), bare(w[0])).ratio() >= .5 for o in z)
+        left = [w for w in W if a <= mid(w) < b and w[3] > -.3 and not w[4] and not known(w)]
+        W = sorted([w for w in W if not a <= mid(w) < b] + z + left, key=lambda w: w[1])
+    return W, win
+
+def to_lines(W):
+    """Words to readable lines: a new line at a pause, the end of a sentence, or a change of voice."""
+    out = []; open_ = {}
+    for w in W:
+        L = open_.get((w[5], w[6]))
+        if L and w[1] - L[-1][2] < .7 and not (re.search(r"[.?!]$", L[-1][0]) and len(L) > 3) and len(L) < 40 and not (out and out[-1] is not L and out[-1][0][1] > L[-1][2]): L.append(w)
+        else: open_[w[5], w[6]] = L = [w]; out.append(L)
+    return sorted(out, key=lambda L: L[0][1])
 
 def vad_segments(x):
     import sherpa_onnx as so
     c = so.VadModelConfig(); c.sample_rate = SR
-    c.silero_vad = so.SileroVadModelConfig(model=str(MODELS / "silero_vad.onnx"), threshold=0.35, min_silence_duration=0.35, min_speech_duration=0.1, window_size=512, max_speech_duration=26)
+    c.silero_vad = so.SileroVadModelConfig(model=str(MODELS / "silero_vad.onnx"), threshold=0.35, min_silence_duration=0.35, min_speech_duration=0.1, window_size=512, max_speech_duration=20)
     v = so.VoiceActivityDetector(c, buffer_size_in_seconds=60); out = []
     def drain():
         while not v.empty():
@@ -420,7 +595,7 @@ def vad_segments(x):
     v.flush(); drain()
     m = []
     for s, e in out:            # join close neighbours so the recogniser has context
-        if m and s - m[-1][1] < 1.0 and e - m[-1][0] <= 27: m[-1] = (m[-1][0], e)
+        if m and s - m[-1][1] < 1.0 and e - m[-1][0] <= 21: m[-1] = (m[-1][0], e)
         else: m.append((s, e))
     return m
 
@@ -430,50 +605,58 @@ def level(x):
     g = np.where(r > 1e-4, np.clip(0.07 / np.maximum(r, 1e-6), 1, 31), 1.0)
     return np.clip(x * np.interp(np.arange(len(x)) / SR, np.arange(n) + .5, g), -1, 1).astype(np.float32)
 
+def bursts(x):
+    """Distinct sounds: stretches that rise clearly above what surrounds them, as (start, end) in seconds."""
+    e = 20 * np.log10(np.sqrt(np.convolve(x ** 2, np.ones(480, np.float32) / 480, "same")[::160]) + 1e-6); n = len(e); g = np.arange(0, n, 20)
+    floor = np.interp(np.arange(n), g, [np.percentile(e[max(0, i - 300):i + 300], 15) for i in g]); out = []
+    for i in np.flatnonzero(e > np.maximum(floor + 9, -62)):
+        if out and i - out[-1][1] <= 30: out[-1][1] = int(i)
+        else: out.append([int(i), int(i)])
+    return [(a / 100, (b + 1) / 100) for a, b in out if b - a >= 5]
+
 def tag_sounds(x, dur):
+    """rows: what each second sounds like in context. events: [start, end, [(label, confidence)...]] for each distinct sound."""
     import sherpa_onnx as so
-    d = MODELS / "sherpa-onnx-ced-small-audio-tagging-2024-04-19"
-    if not d.exists(): return None
-    t = so.AudioTagging(so.AudioTaggingConfig(model=so.AudioTaggingModelConfig(ced=str(d / "model.int8.onnx"), num_threads=threads()), labels=str(d / "class_labels_indices.csv"), top_k=10))
+    d = next((p for p in (MODELS / f"sherpa-onnx-ced-{m}-audio-tagging-2024-04-19" for m in ("base", "small")) if (p / "model.int8.onnx").exists()), None)
+    if not d: return None
+    t = so.AudioTagging(so.AudioTaggingConfig(model=so.AudioTaggingModelConfig(ced=str(d / "model.int8.onnx"), num_threads=threads()), labels=str(d / "class_labels_indices.csv"), top_k=12))
+    def tag(w): s = t.create_stream(); s.accept_waveform(SR, w); return {e.name: round(float(e.prob), 3) for e in t.compute(s) if e.prob >= .03}
     rows = []
-    for k in range(max(1, math.ceil(dur - 1))):
-        w = x[k * SR:(k + 2) * SR]
-        if len(w) < SR // 4: break
-        db = 20 * math.log10(float(np.sqrt(np.mean(w ** 2))) + 1e-9)
-        if db < -75: rows.append((k, db, {})); continue
-        s = t.create_stream(); s.accept_waveform(SR, np.pad(w, (0, 2 * SR - len(w))))
-        rows.append((k, db, {e.name: round(float(e.prob), 3) for e in t.compute(s) if e.prob >= 0.1}))
-    return rows
+    for k in range(max(1, math.ceil(dur - .5))):
+        w = x[max(0, int((k - 1.5) * SR)):int((k + 2.5) * SR)]; here = x[k * SR:(k + 1) * SR]
+        db = 20 * math.log10(float(np.sqrt(np.mean(here ** 2))) + 1e-9) if len(here) else -120
+        rows.append((k, db, {} if 20 * math.log10(float(np.abs(w).max()) + 1e-9) < -70 else tag(np.pad(w, (0, max(0, 4 * SR - len(w)))))))
+    B, ev = bursts(x), []
+    for a, b in B:                                      # each sound alone, evened out, then weighed together with its surroundings
+        w = x[int(max(0, a - .05) * SR):int(min(b + .05, a + 6) * SR)]; w = w * min(30, .07 / (float(np.sqrt(np.mean(w ** 2))) + 1e-9)); z = tag(np.pad(w, (0, max(0, 2 * SR - len(w)))))
+        near_ = [r[2] for r in rows if min(r[0] + 2.5, b) - max(r[0] - 1.5, a) >= .6 * min(b - a, 4)]; c = {n: max(q.get(n, 0) for q in near_) for n in set().union(*near_)} if near_ else {}
+        L = [(n, round(max(z.get(n, 0), c.get(n, 0) if z.get(n, 0) >= .05 else 0), 2)) for n in set(z) | set(c) if z.get(n, 0) >= .3 or z.get(n, 0) >= .05 and c.get(n, 0) >= .5 or z.get(n, 0) >= .08 and z.get(n, 0) + c.get(n, 0) >= .45]
+        ev.append([a, b, sorted(L, key=lambda v: -v[1])])
+    live = {}
+    for k, _, z in rows:                                # steady or masked sounds that are not distinct bursts: music, rain, engines under speech
+        for n, p in z.items():
+            if p < .5 or any(a - .5 < k + 1 and b + .5 > k and any(m == n for m, _ in L) for a, b, L in ev): continue
+            if n in live and k <= live[n][1]: live[n][1] = k + 1; live[n][2][0] = (n, max(p, live[n][2][0][1]))
+            else: live[n] = [k, k + 1, [(n, p)]]; ev.append(live[n])
+    return dict(rows=rows, events=sorted(ev, key=lambda v: v[0]))
 
 VOICE = {"Speech", "Male speech, man speaking", "Female speech, woman speaking", "Child speech, kid speaking", "Conversation", "Narration, monologue",
          "Singing", "Male singing", "Female singing", "Child singing", "Rapping", "Choir", "Whispering", "Shout", "Yell", "Chant", "Speech synthesizer", "Babbling"}
 
-def voice_p(r): return max([p for n, p in r[2].items() if n in VOICE] or [0.0])
+def voice_p(z): return max([p for n, p in z if n in VOICE] or [0.0])
 
 def diarize(x):
     import sherpa_onnx as so
-    seg, emb = MODELS / "sherpa-onnx-pyannote-segmentation-3-0/model.onnx", MODELS / "3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx"
+    seg, emb = MODELS / "sherpa-onnx-pyannote-segmentation-3-0/model.onnx", MODELS / "wespeaker_en_voxceleb_resnet34_LM.onnx"
     if not (seg.exists() and emb.exists()): return None
     c = so.OfflineSpeakerDiarizationConfig(
         segmentation=so.OfflineSpeakerSegmentationModelConfig(pyannote=so.OfflineSpeakerSegmentationPyannoteModelConfig(model=str(seg)), num_threads=threads()),
         embedding=so.SpeakerEmbeddingExtractorConfig(model=str(emb), num_threads=threads()),
-        clustering=so.FastClusteringConfig(num_clusters=-1, threshold=0.6))
+        clustering=so.FastClusteringConfig(num_clusters=-1, threshold=0.8))
     order, out = {}, []
     for r in so.OfflineSpeakerDiarization(c).process(x).sort_by_start_time():
         out.append((r.start, r.end, order.setdefault(r.speaker, f"S{len(order) + 1}")))
     return out
-
-def spans(rows, thr=0.3):
-    """Merge per-second tags into [start, end, label, peak] events."""
-    done, live = [], {}
-    for k, _, tags in rows:
-        for n, p in tags.items():
-            if p < thr: continue
-            if n in live and k <= live[n][1]: live[n][1] = k + 2; live[n][3] = max(live[n][3], p)
-            else:
-                if n in live: done.append(live[n])
-                live[n] = [k, k + 2, n, p]
-    return sorted(done + list(live.values()))
 
 def stage_audio(job, a):
     shutil.rmtree(job.p("audio"), ignore_errors=True); job.p("audio").mkdir()
@@ -495,39 +678,26 @@ def stage_audio(job, a):
         if rms < -80: T["silent"] = True; tracks.append(T); log(f"  track {num}: digital silence"); continue
         gain = min(20.0, 0.1 / (10 ** (rms / 20))) if rms < -35 else 1.0     # very quiet tracks are lifted for the models only
         x = np.clip(x * gain, -1, 1).astype(np.float32)
-        rows = tag_sounds(x, dur)
-        if rows is None: T["problems"].append("sound tagging model missing")
+        G = tag_sounds(x, dur); rows = G and [(k, z) for k, _, z in G["rows"]]
+        if G is None: T["problems"].append("sound tagging model missing")
         else:
-            T["sounds"] = [dict(start=s, end=min(e, dur), label=n, peak=p) for s, e, n, p in spans(rows)]
-            T["level_curve_db"] = [round(r[1] - 20 * math.log10(gain), 1) for r in rows]
-        if rec is None: rec = recognizer("en")
-        if rec is None or not (MODELS / "silero_vad.onnx").exists(): T["problems"].append("speech model missing: speech was NOT transcribed")
+            T["sounds"] = [dict(start=round(s, 2), end=round(min(e, dur), 2), label=n, peak=p, group=i) for i, (s, e, L) in enumerate(G["events"]) for n, p in L[:4]]
+            T["level_curve_db"] = [round(r[1] - 20 * math.log10(gain), 1) for r in G["rows"]]; T["unnamed_sounds"] = [[round(s, 2), round(min(e, dur), 2)] for s, e, L in G["events"] if not L]
+        if rec is None and all((MODELS / m).exists() for m in ("silero_vad.onnx", "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8")): rec = Listener()
+        if rec is None: T["problems"].append("speech model missing: speech was NOT transcribed")
         else:
-            seg = [(s, e, "") for s, e in vad_segments(x)]
-            # Second pass with quiet stretches lifted, so whispers and background voices are not skipped.
-            free = lambda s, e: sum(max(0, min(e, q) - max(s, p)) for p, q, _ in seg) < 0.2 * (e - s)
-            seg += [(s, e, "") for s, e in vad_segments(level(x)) if free(s, e)]
-            # Anything the tagger hears as a voice but the detector skipped is transcribed too, and marked.
-            for r in rows or []:
-                if voice_p(r) >= 0.4:
-                    s, e = r[0], min(r[0] + 2, dur)
-                    if sum(max(0, min(e, q) - max(s, p)) for p, q, _ in seg) < 0.2:
-                        if seg and seg[-1][2] == "rescued" and s <= seg[-1][1] and e - seg[-1][0] <= 24: seg[-1] = (seg[-1][0], e, "rescued")
-                        else: seg.append((s, e, "rescued"))
-            who = diarize(x)
+            seg = vad_segments(x); free = lambda s, e: sum(max(0, min(e, q) - max(s, p)) for p, q in seg) < 0.2 * (e - s)
+            seg += [(s, e) for s, e in vad_segments(level(x)) if free(s, e)]                 # whispers and background voices
+            voices = [(s, e) for s, e, L in (G or {}).get("events", []) if voice_p(L) >= .4]
+            seg += [(s, min(e, s + 20)) for s, e in voices if free(s, e)]                        # voices the detector skipped but the sound tagger heard
+            t1 = time.time(); who = diarize(x); t2 = time.time()
             if who is None: T["problems"].append("speaker model missing")
-            for i, (s, e, kind) in enumerate(sorted(seg)):
-                if i and i % 100 == 0: log(f"  transcribed to {ts(s)}")
-                lines, lang = transcribe(rec, x, s, e)
-                heard = max([voice_p(r) for r in rows or [] if r[0] < e and r[0] + 2 > s] or [0 if rows else 1])
-                if not lines and heard >= 0.4: T["speech"].append(dict(start=s, end=e, text="[voice heard, words not recognised]", speaker=None, lang=None, uncertain=True, unlikely=False))
-                for p, q, text in lines:
-                    if re.fullmatch(r"\s*([*(\[♪].*[*)\]♪]|[^\w]*)\s*", text): T.setdefault("sound_captions", []).append(dict(start=round(p, 2), end=round(q, 2), text=text)); continue
-                    ov = {}
-                    for ds, de, sp in who or []: ov[sp] = ov.get(sp, 0) + max(0, min(q, de) - max(p, ds))
-                    sp = max(ov, key=ov.get) if ov and max(ov.values()) > 0 else None
-                    words = text.lower().split(); loop = len(words) > 12 and len(set(words)) / len(words) < 0.3
-                    T["speech"].append(dict(start=round(p, 3), end=round(q, 3), text=text, speaker=sp, lang=lang, uncertain=bool(kind or loop or heard < 0.2), unlikely=heard < 0.2))
+            W, both = transcribe(rec, x, sorted(seg), who); T["overlaps"] = [[round(s, 2), round(e, 2)] for s, e in both]; T["timing"] = dict(sounds_and_voice=round(t1 - t0, 1), speakers=round(t2 - t1, 1), words=round(time.time() - t2, 1), heard_seconds=round(rec.seconds, 1))
+            for L in to_lines(W):
+                s_, e_ = L[0][1], L[-1][2]; heard = max([voice_p(z.items()) for k, z in rows or [] if k < e_ and k + 1 > s_] or [0 if rows else 1]); text = " ".join(w[0] for w in L); u = text.lower().split(); loop = len(u) > 12 and len(set(u)) / len(u) < .3
+                T["speech"].append(dict(start=round(s_, 3), end=round(e_, 3), text=text, speaker=L[0][5], doubtful=[w[0] for w in L if w[4]], uncertain=bool(loop or sum(w[4] for w in L) > len(L) / 2), unlikely=heard < .1, background=L[0][6],
+                                        words=[[w[0], round(w[1], 2), round(w[2], 2), round(w[3], 2)] for w in L]))
+            T["wordless"] = [[round(s, 2), round(e, 2)] for s, e in voices if not any(L["start"] < e and L["end"] > s for L in T["speech"])]
             T["speakers"] = len({s["speaker"] for s in T["speech"]} - {None})
         n = job.p("audio", f"track{num}")
         with open(f"{n}.srt", "w") as f:
@@ -542,12 +712,15 @@ def stage_audio(job, a):
 _ocr = None
 def _ocr_init(size):
     global _ocr
+    cpu = Path("/proc/cpuinfo").read_text() if Path("/proc/cpuinfo").exists() else ""
     import logging; logging.disable(logging.CRITICAL)
     from rapidocr import EngineType, RapidOCR
     try: import openvino; kind = EngineType.OPENVINO      # about 2.6x faster per core than onnxruntime on x86
     except ImportError: kind = EngineType.ONNXRUNTIME
     eng = RapidOCR(params={"Global.max_side_len": 4000, "Det.limit_type": "max", "Det.limit_side_len": size, "Global.text_score": 0.35, "Global.log_level": "critical", "Det.engine_type": kind, "Rec.engine_type": kind,
-                           "EngineConfig.onnxruntime.intra_op_num_threads": 1, "EngineConfig.openvino.inference_num_threads": 1})
+                           "EngineConfig.onnxruntime.intra_op_num_threads": 1, "EngineConfig.openvino.inference_num_threads": 1,
+                           "EngineConfig.openvino.enable_cpu_pinning": False,       # otherwise every reader process sits on the same core
+                           "EngineConfig.openvino.inference_precision_hint": "bf16" if "amx_bf16" in cpu else "f32"})
     _ocr = lambda im: eng(im, use_cls=False)
 
 def _ocr_one(task):
@@ -594,12 +767,11 @@ def stage_text(job, a):
     if not job.video: return
     fr, fi, M = job.frames(), jload(job.p("frames.json")), jload(job.p("moments.json")); times = [f["t"] for f in fr]; end = fi["end"]; asp = job.video["width"] / job.video["height"]
     path = lambda n: str(job.p("keep", f"f{n:07d}.jpg")); T = len(times); t0 = time.time()
-    small = {n: cv2.resize(cv2.imread(path(n)), (max(20, round(640 * min(1, asp) / 5) * 5), max(20, round(640 * min(1, 1 / asp) / 5) * 5)), interpolation=cv2.INTER_AREA) for n in fi["whole"]}
+    small = {n: cv2.resize(cv2.imread(path(n)), (max(20, round(640 * min(1, asp) / 5) * 5), max(20, round(640 * min(1, 1 / asp) / 5) * 5)), interpolation=cv2.INTER_AREA) for n in fi["read"]}
     W, plan, tasks = [], [], []
-    for n in fi["whole"]:
+    for n in fi["read"]:
         if W and same_look(small[n], small[W[-1]]): continue
         cutn = W and any(fr[k]["cut"] for k in range(W[-1] + 1, n + 1))
-        if W and not cutn and times[n] - times[W[-1]] < .45 and n + 1 < T and not fr[n + 1]["cut"]: continue
         B = None if not W or cutn else bands(small[W[-1]], small[n])
         plan.append(B); W.append(n); tasks += [((n, None), path(n), None)] if B is None else [((n, k), path(n), (0, p, 1, q)) for k, (p, q) in enumerate(B)]
     got, fails = {}, []
@@ -680,9 +852,14 @@ def events(job):
     tr = jload(job.p("audio.json")) or []
     for T in tr:
         k = f"[track {T['track']}]" if len(tr) > 1 else ""
-        ev += [(s["start"], s["end"], "SPEECH" + k, (f"{s['speaker']}: " if s["speaker"] else "") + s["text"] + (" [unverified]" if s["unlikely"] else " [uncertain]" if s["uncertain"] else "")) for s in T["speech"]]
-        said = lambda s: s["label"] in VOICE and any(q["start"] < s["end"] and q["end"] > s["start"] for q in T["speech"])
-        ev += [(s["start"], s["end"], "SOUND" + k, f"{s['label']} ({s['peak']:.2f})") for s in T["sounds"] if not said(s)]
+        ev += [(s["start"], s["end"], "SPEECH" + k, (f"{s['speaker']}: " if s["speaker"] else "") + s["text"] + (" [faint background voice, unsure]" if s.get("background") else " [unverified]" if s["unlikely"] else " [uncertain]" if s["uncertain"] else f" [unsure: {', '.join(s['doubtful'])}]" if s["doubtful"] else "")) for s in T["speech"]]
+        ev += [(p, q, "SPEECH" + k, "[voice heard, no words recognised]") for p, q in T.get("wordless", [])]
+        by = {}
+        for q in T["sounds"]: by.setdefault(q["group"], []).append(q)
+        for g in by.values():
+            a, b = g[0]["start"], g[0]["end"]; talk = any(q["start"] < b and q["end"] > a for q in T["speech"]); L = [q for q in g if not (talk and q["label"] in VOICE)]
+            if L: ev.append((a, b, "SOUND" + k, ", ".join(f"{q['label']} ({q['peak']:.2f})" for q in L)))
+        ev += [(a, b, "SOUND" + k, "[a sound, not recognised]") for a, b in T.get("unnamed_sounds", []) if not any(q["start"] < b and q["end"] > a for q in T["speech"])]
     for L in (jload(job.p("text.json")) or {}).get("lines", []):
         if junk(L): continue
         ev.append((L["start"], L["end"], "TEXT", L["text"] + (" [uncertain]" if L["score"] < .7 else "") + (f" (typed from {ts(L['typed_from'])})" if "typed_from" in L else "")))
@@ -691,10 +868,55 @@ def events(job):
         for f in job.frames():
             if f["cut"]: shot += 1; ev.append((f["t"], f["t"], "CUT", f"shot {shot} starts"))
     rv = jload(job.p("review.json")) or {}
+    by = {}
     for s in jload(job.p("sheets.json")) or []:
-        if s["sheet"] in rv: ev.append((s["start"], s["end"], "SEEN", f"({s['sheet']}) {rv[s['sheet']]}"))
+        if s["sheet"] in rv: by.setdefault(rv[s["sheet"]], []).append(s)
+    ev += [(min(s["start"] for s in S), max(s["end"] for s in S), "SEEN", n) for n, S in by.items()]
     rank = dict(CHAPTER=0, CUT=1, SEEN=2)
     return sorted(ev, key=lambda e: (round(e[0], 3), rank.get(e[2], 3)))
+
+def cross_check(job):
+    """Compare what was said with captions on screen at the same moment. Unsure words take the caption's spelling; other
+    differences are returned for a look, as (time, heard, on screen)."""
+    X, A, out = jload(job.p("text.json")), jload(job.p("audio.json")), []
+    if not X or not A: return out
+    T = [L for L in X["lines"] if L["score"] > .8 and len(L["text"]) > 2]
+    for S in (s for t in A for s in t["speech"]):
+        near_ = [L for L in T if L["start"] < S["end"] + .6 and L["end"] > S["start"] - .6]; C = [w for L in sorted(near_, key=lambda L: (L["start"], L["box"][1], L["box"][0])) for w in L["text"].split() if bare(w)]
+        if len(C) < 2: continue
+        W = S["words"]; ops = difflib.SequenceMatcher(None, [bare(w[0]) for w in W], [bare(c) for c in C], autojunk=False).get_opcodes()
+        if sum(b - a for op, a, b, _, _ in ops if op == "equal") < max(2, .4 * len(W)): continue        # those are not captions of this line
+        for op, a, b, c, d in ops:
+            if op != "replace" or b - a != d - c: continue
+            for w, k in zip(W[a:b], C[c:d]):
+                if re.search(r"\d", w[0] + k) or difflib.SequenceMatcher(None, bare(w[0]), bare(k)).ratio() < .45: continue
+                if w[3] < -.2 or w[0] in S["doubtful"]:
+                    old = w[0]; tail = re.search(r"\W*$", old).group(); w[0] = re.sub(r"\W+$", "", k.capitalize() if k.isupper() and old[:1].isupper() else k.lower() if k.isupper() else k) + tail
+                    S.setdefault("spelled_from_screen", []).append([old, w[0]]); S["doubtful"] = [q for q in S["doubtful"] if q != old]
+                else: out.append((w[1], w[0], k))
+        S["text"] = " ".join(w[0] for w in W)
+    jsave(job.p("audio.json"), A); return out
+
+def look_closer(job):
+    """Moments worth a second look, each with the command that settles it."""
+    L, d = [], shlex.quote(str(job.dir)); fi = jload(job.p("frames.json"))
+    if job.video and fi:
+        fr = job.frames(); sh = sorted({n for s in jload(job.p("sheets.json")) or [] if s["sheet"].startswith("frames") for n in s["frames"]}); G = []
+        for a, b in zip(sh, sh[1:] + [len(fr) - 1]):
+            hid = [f["motion"] for f in fr[a + 1:b] if not f["cut"]]
+            if len(hid) >= 3 and sum(hid) / len(hid) > 5: G.append([sum(hid), a, b])
+        G = sorted(sorted(G, reverse=True)[:6], key=lambda g: g[1]); M = []
+        for w, a, b in G:
+            if M and a <= M[-1][1] + 2: M[-1][1] = b
+            else: M.append([a, b])
+        for a, b in M: L.append(f"{ts(fr[a]['t'])}-{ts(fr[b]['t'])} fast action between the frames shown: `vx strip {d} {ts(fr[a]['t'])} {ts(fr[b]['t'])}`")
+        if fi.get("moments_not_pictured"): L.append(f"{fi['moments_not_pictured']} weaker sudden changes have no close-up (moments.json)")
+    for T in jload(job.p("audio.json")) or []:
+        for S in T["speech"]:
+            if S["doubtful"] and not S.get("background") and not S["unlikely"]: L.append(f"{ts(S['start'])} unsure of the word(s) {', '.join(S['doubtful'][:8])}: check captions and context")
+        for s, e in T.get("wordless", []): L.append(f"{ts(s)}-{ts(e)} a voice without recognisable words: `vx listen {d} {ts(s)} {ts(e)}`")
+    L += [f"{ts(t)} heard \"{a}\", but the screen says \"{b}\"" for t, a, b in jload(job.p("conflicts.json")) or []]
+    return L
 
 def coverage(job):
     ok, gap, note, todo = [], [], [], []
@@ -738,7 +960,7 @@ def coverage(job):
         (gap if short > 0.5 else ok).append(f"{k}: {min(T['decoded_seconds'], T['expected_seconds']):.1f}s of {T['expected_seconds']:.1f}s decoded and swept.")
         gap += [f"{k}: {p}" for p in T["problems"]]
         if T.get("note"): note.append(f"{k}: {T['note']}.")
-        un = [s for s in T["speech"] if s["uncertain"] and not s["unlikely"]]; no = sum(s["unlikely"] for s in T["speech"])
+        un = [s for s in T["speech"] if s["uncertain"] and not s["unlikely"] and not s.get("background")]; no = sum(s["unlikely"] for s in T["speech"])
         if no: note.append(f"{k}: {no} line(s) are unverified: words were recognised but no clear voice was detected, so they may be sung lyrics or misheard music.")
         if un: note.append(f"{k}: {len(un)} speech line(s) uncertain, at {', '.join(ts(s['start']) for s in un[:8])}{' ...' if len(un) > 8 else ''}")
     for s in E.get("subs", []): (ok if s["file"] else gap).append(f"Subtitle stream {s['stream']} ({s['codec']}) " + (f"extracted to embedded/{s['file']}." if s["file"] else "could not be turned into text."))
@@ -751,6 +973,8 @@ def build(job):
     lines = [f"# Timeline: {Path(job.src).name}", "", f"Length {ts(job.duration)}. TEXT = read off the screen, SEEN = Claude's notes from looking at the frames.", ""]
     post = jload(job.p("post.json"))
     if post: lines += ["## Post details", *[f"- {k}: {v}" for k, v in post.items() if v and k != "other_videos"], ""]
+    todo = look_closer(job)
+    if todo: lines += ["## Look closer (only where it matters for the question)", *[f"- {x}" for x in todo[:16]], *([f"- and {len(todo) - 16} more"] if len(todo) > 16 else []), "", "## What happens", ""]
     lines += [f"[{ts(s)}" + (f" - {ts(e)}" if e - s > .05 else "") + f"] {k}: {t}" for s, e, k, t in ev]
     job.p("timeline.md").write_text("\n".join(lines) + "\n")
     ok, note, todo, gap = coverage(job)
@@ -781,7 +1005,9 @@ def fetch(url, out, res):
     jsave(out / "post.json", dict({k: d[k] for k in keep if d.get(k) not in (None, [], "")}, best_available=max([min(f.get("width") or 0, f.get("height") or 0) for f in d.get("formats", [])] or [0]), other_videos=paths[1:]))
     return paths[0]
 
-def _audio_worker(out): stage_audio(Job(out), None)
+def _audio_worker(out, share):
+    global SHARE
+    SHARE = share; stage_audio(Job(out), None)
 
 def cmd_run(a):
     url = re.match(r"https?://", a.video)
@@ -800,7 +1026,7 @@ def cmd_run(a):
     snd = None
     if any(n == "audio" for n, _ in todo):          # sound runs alongside the frame scan
         (out / "audio.json").unlink(missing_ok=True); state.pop("audio", None)
-        snd = get_context("spawn").Process(target=_audio_worker, args=(str(out),)); snd.start()
+        snd = get_context("spawn").Process(target=_audio_worker, args=(str(out), .5 if job.video and len(todo) > 1 else 1.0)); snd.start()
     try:
         for name, fn in todo:
             if name == "audio":                      # wait here: text reading and speech slow each other down
@@ -810,7 +1036,9 @@ def cmd_run(a):
             else: log(f"{name} ..."); fn(job, a); done(name)
     finally:
         if snd and snd.is_alive(): snd.terminate()
+    if todo: jsave(job.p("conflicts.json"), cross_check(job))
     print(build(job)); print(f"Output folder: {out.resolve()}")
+    sh = [s["sheet"] for s in jload(job.p("sheets.json")) or []]; print("Now read: timeline.md" + (" and every picture in sheets/: " + ", ".join(f"{n}.jpg" for n in sh) if sh else ""))
 
 def nearest(fr, spec):
     if str(spec).startswith("#"): return min(int(spec[1:]), len(fr) - 1)
@@ -850,20 +1078,18 @@ def cmd_strip(a):
 def cmd_listen(a):
     job = Job(a.dir); s, e = parse_t(a.start), parse_t(a.end); idx = job.info["audio"][a.track - 1]
     x, _ = load_pcm(job, idx, s, e); x, _ = to_mono(x); x = x / max(1e-4, float(np.abs(x).max())) * .9
-    rec = recognizer("en")
-    if rec is None: die("speech model missing")
-    for p in np.arange(0, len(x) / SR, 25):
-        for q, r, t in transcribe(rec, x, p, min(p + 25, len(x) / SR))[0]: print(f"[{ts(s + q)} - {ts(s + r)}] {t}")
-    for q, r, n, pr in spans(tag_sounds(x, len(x) / SR) or [], .15): print(f"[{ts(s + q)} - {ts(min(e, s + r))}] sound: {n} ({pr:.2f})")
+    L = Listener(); dur = len(x) / SR; W, _ = transcribe(L, x, [(0, dur)], diarize(x)) if dur <= 21 else transcribe(L, x, vad_segments(x), diarize(x))
+    for w in to_lines(W): print(f"[{ts(s + w[0][1])} - {ts(s + w[-1][2])}] {w[0][5] or '?'}: " + " ".join(v[0] + ("(?)" if v[4] else "") for v in w))
+    for q, r, G in (tag_sounds(x, len(x) / SR) or dict(events=[]))["events"]: print(f"[{ts(s + q)} - {ts(min(e, s + r))}] sound: " + (", ".join(f"{n} ({p:.2f})" for n, p in G[:4]) or "not recognised"))
     o = job.p("zoom"); o.mkdir(exist_ok=True); o = o / f"spectrum_{s:.2f}-{e:.2f}.png"
     run(["ffmpeg", "-nostdin", "-y", "-v", "error", "-i", job.src, "-map", f"0:{idx}", "-af", f"aresample=async=1:first_pts=0,atrim={s}:{e}", "-f", "wav", o.with_suffix(".wav")])
     run(["ffmpeg", "-nostdin", "-y", "-v", "error", "-i", o.with_suffix(".wav"), "-lavfi", "showspectrumpic=s=1400x500:scale=log", o]); print(o.resolve())
 
 def cmd_seen(a):
-    job = Job(a.dir); sh = [s["sheet"] for s in jload(job.p("sheets.json")) or []]; name = a.sheet
-    if name not in sh: die(f"no {name}; there are {len(sh)} sheets")
+    job = Job(a.dir); sh = [s["sheet"] for s in jload(job.p("sheets.json")) or []]; names = sh if a.sheet == "all" else [a.sheet]
+    if not set(names) <= set(sh): die(f"no {a.sheet}; the sheets are {', '.join(sh)}")
     if len(a.notes.split()) < 5: die("write down what the sheet shows, not just that it was viewed")
-    rv = jload(job.p("review.json")) or {}; rv[name] = a.notes; jsave(job.p("review.json"), rv); build(job)
+    rv = jload(job.p("review.json")) or {}; rv.update({n: a.notes for n in names}); jsave(job.p("review.json"), rv); build(job)
     left = [s for s in sh if s not in rv]; print(f"{len(rv)} of {len(sh)} sheets viewed" + (f"; next: {job.p('sheets', left[0] + '.jpg').resolve()}" if left else "; all done"))
 
 def cmd_status(a): print(build(Job(a.dir)))
@@ -881,7 +1107,7 @@ def main():
     p = add("frame", cmd_frame, "exact full-resolution frame(s)"); p.add_argument("dir"); p.add_argument("at", nargs="+", help="time (75.2, 1:15.2) or #frame"); p.add_argument("--crop", help="x,y,w,h as fractions 0-1; small areas are enlarged")
     p = add("strip", cmd_strip, "contact sheets of a time range, every frame unless --fps"); p.add_argument("dir"); p.add_argument("start"); p.add_argument("end"); p.add_argument("--fps", type=float); p.add_argument("--per-sheet", type=int, default=20)
     p = add("listen", cmd_listen, "second pass over a stretch of audio"); p.add_argument("dir"); p.add_argument("start"); p.add_argument("end"); p.add_argument("--track", type=int, default=1)
-    p = add("seen", cmd_seen, "record what a contact sheet shows"); p.add_argument("dir"); p.add_argument("sheet"); p.add_argument("notes")
+    p = add("seen", cmd_seen, "record what a contact sheet shows"); p.add_argument("dir"); p.add_argument("sheet", help="a sheet name, or: all"); p.add_argument("notes")
     p = add("status", cmd_status, "print the coverage report"); p.add_argument("dir")
     p = add("find", cmd_find, "search speech, text, sounds and notes"); p.add_argument("dir"); p.add_argument("query")
     a = P.parse_args(); a.f(a)

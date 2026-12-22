@@ -1,41 +1,58 @@
 #!/usr/bin/env bash
-# First-use install: Python packages from PyPI, speech/sound models from the sherpa-onnx GitHub releases.
+# First-use install, about 0.9 GB: Python packages from PyPI; free speech, sound and voice models from Hugging Face, with the
+# sherpa-onnx GitHub releases as a second source. Everything is fetched at the same time and checked against a pinned checksum.
 # Safe to re-run. A model that cannot be fetched is reported and skipped; vx.py then lists it as a coverage gap.
 set -uo pipefail
-H="${VIDEO_MODE_HOME:-$HOME/.cache/video-mode}"; M="$H/models"; mkdir -p "$M"
+H="${VIDEO_MODE_HOME:-$HOME/.cache/video-mode}"; M="$H/models"; mkdir -p "$M"; rm -f "$H/.failed"
 say() { echo "[video-mode setup] $*"; }
+t0=$SECONDS
 
-if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
+system() {
+  command -v ffmpeg >/dev/null && command -v ffprobe >/dev/null && return 0
   say "installing ffmpeg"
-  if command -v apt-get >/dev/null && [ "$(id -u)" = 0 ]; then
-    (apt-get update -qq && apt-get install -y -qq ffmpeg) >/dev/null 2>&1
+  if command -v apt-get >/dev/null && [ "$(id -u)" = 0 ]; then (apt-get update -qq && apt-get install -y -qq ffmpeg) >/dev/null 2>&1
   elif command -v brew >/dev/null; then brew install ffmpeg >/dev/null 2>&1; fi
-  command -v ffmpeg >/dev/null && command -v ffprobe >/dev/null || { say "ERROR: ffmpeg/ffprobe are required and could not be installed"; exit 1; }
-fi
-
-if [ ! -x "$H/venv/bin/python" ]; then
-  say "creating Python environment"
-  python3 -m venv "$H/venv" 2>/dev/null || { command -v uv >/dev/null && uv venv --seed -q "$H/venv"; } || { say "ERROR: could not create a Python environment"; exit 1; }
-fi
-"$H/venv/bin/python" -m pip install -q --disable-pip-version-check \
-  numpy pillow opencv-python-headless onnxruntime rapidocr sherpa-onnx yt-dlp || { say "ERROR: Python packages failed to install"; exit 1; }
-
-B=https://github.com/k2-fsa/sherpa-onnx/releases/download
-ok=1
-get() { # url, sha256, final path
-  [ -e "$3" ] && return 0
-  local f="$M/$(basename "$1")"
-  say "downloading $(basename "$1")"
-  if ! curl -fsSL --retry 4 -o "$f.part" "$B/$1"; then say "WARNING: could not download $1"; rm -f "$f.part"; ok=0; return 1; fi
-  local got; got="$( (sha256sum "$f.part" 2>/dev/null || shasum -a 256 "$f.part") | cut -d' ' -f1)"
-  if [ "$got" != "$2" ]; then say "WARNING: checksum mismatch for $1 (got $got), discarded"; rm -f "$f.part"; ok=0; return 1; fi
-  mv "$f.part" "$f"
-  case "$f" in *.tar.bz2) "$H/venv/bin/python" -I -c 'import sys,tarfile; tarfile.open(sys.argv[1]).extractall(sys.argv[2], filter="data")' "$f" "$M" && rm -f "$f";; esac
+  command -v ffmpeg >/dev/null && command -v ffprobe >/dev/null || { say "ERROR: ffmpeg/ffprobe are required and could not be installed"; touch "$H/.failed"; }
 }
-get asr-models/silero_vad.onnx 9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6 "$M/silero_vad.onnx"
-get asr-models/sherpa-onnx-whisper-turbo.tar.bz2 b11acbbcd660b44a8e0df33724feb5aaa709cf65668f2823d59f656312544f22 "$M/sherpa-onnx-whisper-turbo"
-get audio-tagging-models/sherpa-onnx-ced-small-audio-tagging-2024-04-19.tar.bz2 a3c9ef3e7f8dcf2720b148bb3c32a882a896a4abb00450a6c091772c54d11ef5 "$M/sherpa-onnx-ced-small-audio-tagging-2024-04-19"
-get speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2 24615ee884c897d9d2ba09bb4d30da6bb1b15e685065962db5b02e76e4996488 "$M/sherpa-onnx-pyannote-segmentation-3-0"
-get speaker-recongition-models/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx f1ee61be04000b50392a63442e5dd9feaea7e81dddd494d3647cf1c3d88a1498 "$M/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx"
-if [ "$ok" = 1 ]; then touch "$H/ready-v1"; say "ready"; else say "usable, but some models are missing; they will be retried next time"; fi
+python_() {
+  [ -x "$H/venv/bin/python" ] || python3 -m venv "$H/venv" 2>/dev/null || { rm -rf "$H/venv"; command -v uv >/dev/null && uv venv --seed -q "$H/venv"; } || { say "ERROR: could not create a Python environment"; touch "$H/.failed"; return; }
+  "$H/venv/bin/python" -m pip install -q --disable-pip-version-check numpy pillow opencv-python-headless onnxruntime rapidocr sherpa-onnx yt-dlp || { say "ERROR: Python packages failed to install"; touch "$H/.failed"; return; }
+  # optional: reads text about twice as fast on Intel/AMD; everything works without it
+  "$H/venv/bin/python" -m pip install -q --disable-pip-version-check openvino 2>/dev/null || true
+}
+sum() { (sha256sum "$1" 2>/dev/null || shasum -a 256 "$1") | cut -d' ' -f1; }
+get() { # sha256, place under models/, then one or more sources
+  local want="$1" to="$M/$2" u; shift 2
+  [ -e "$to" ] && return 0
+  mkdir -p "$(dirname "$to")"
+  for u in "$@"; do
+    curl -fsSL --retry 3 --connect-timeout 20 -o "$to.part" "$u" && [ "$(sum "$to.part")" = "$want" ] && { mv "$to.part" "$to"; return 0; }
+  done
+  rm -f "$to.part"; say "WARNING: could not get $(basename "$to")"; echo "$to" >> "$H/.missing"
+}
+rm -f "$H/.missing"; say "installing (first use only)"
+HF=https://huggingface.co; GH=https://github.com/k2-fsa/sherpa-onnx/releases/download
+P=sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8; C=sherpa-onnx-ced-small-audio-tagging-2024-04-19; N=sherpa-onnx-pyannote-segmentation-3-0
+system & python_ &
+get 92a10bd9c23936ea0566c29f963bc57c2a5df4261b6a8921c39abea66557ca8b $P/encoder.int8.onnx $HF/csukuangfj/$P/resolve/main/encoder.int8.onnx &
+get 4d097bae3bac5c96018d5293ba39f1b657296102b142affda40378f38b020f41 $P/decoder.int8.onnx $HF/csukuangfj/$P/resolve/main/decoder.int8.onnx &
+get 77a29f3e5ac7d37074e0af465391b80f314015d5b97f0f90c6c7767f1d56f428 $P/joiner.int8.onnx $HF/csukuangfj/$P/resolve/main/joiner.int8.onnx &
+get ec182b70dd42113aff6c5372c75cac58c952443eb22322f57bbd7f53977d497d $P/tokens.txt $HF/csukuangfj/$P/resolve/main/tokens.txt &
+get ccb9f661014c047e5878a140eda1d816b5579a9ac32a196f062240872e32f489 $C/model.int8.onnx $HF/k2-fsa/$C/resolve/main/model.int8.onnx &
+get cdd1049833c4b86127c2773ac0d14a2754b6a6d0d1798002ed5c66e699708429 $C/class_labels_indices.csv $HF/k2-fsa/$C/resolve/main/class_labels_indices.csv &
+get 220ad67ca923bef2fa91f2390c786097bf305bceb5e261d4af67b38e938e1079 $N/model.onnx $HF/csukuangfj/$N/resolve/main/model.onnx &
+get 9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6 silero_vad.onnx $GH/asr-models/silero_vad.onnx &
+get ce2c5db3fb2c438f1d58de35577c951bc27ea0d41ef74968de4a480a1a59e39b wespeaker_en_voxceleb_resnet34_LM.onnx $HF/csukuangfj/speaker-embedding-models/resolve/main/wespeaker_en_voxceleb_resnet34_LM.onnx $GH/speaker-recongition-models/wespeaker_en_voxceleb_resnet34_LM.onnx &
+get 3fa85c7bb2537ced4bb7acb2ea91255c7d6b222fd3d0fae5088e8a3999a963fd convtasnet_sepnoisy_16k.onnx $HF/iamdgarcia/ConvTasNet_Libri2Mix_sepnoisy_16k-onnx/resolve/main/convtasnet_sepnoisy_16k.onnx &
+wait
+[ -e "$H/.failed" ] && exit 1
+# second source for whole model folders
+again() { # folder, archive on GitHub, its sha256
+  grep -q "/$1/" "$H/.missing" 2>/dev/null || return 0
+  say "trying the second source for $1"; curl -fsSL --retry 3 -o "$M/a.tar.bz2" "$GH/$2" && [ "$(sum "$M/a.tar.bz2")" = "$3" ] &&
+    "$H/venv/bin/python" -I -c 'import sys,tarfile; tarfile.open(sys.argv[1]).extractall(sys.argv[2], filter="data")' "$M/a.tar.bz2" "$M" && sed -i.bak "\#/$1/#d" "$H/.missing"; rm -f "$M/a.tar.bz2" "$H/.missing.bak"
+}
+again $C audio-tagging-models/$C.tar.bz2 a3c9ef3e7f8dcf2720b148bb3c32a882a896a4abb00450a6c091772c54d11ef5
+again $N speaker-segmentation-models/$N.tar.bz2 24615ee884c897d9d2ba09bb4d30da6bb1b15e685065962db5b02e76e4996488
+if [ -s "$H/.missing" ]; then say "usable, but some models are missing; they will be retried next time"; else rm -f "$H/.missing"; touch "$H/ready-v2"; say "ready in $((SECONDS - t0))s"; fi
 exit 0
