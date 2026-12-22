@@ -1,0 +1,5 @@
+{
+  "name": "video-mode",
+  "version": "1.0.0",
+  "description": "Full-coverage video analysis: accounts for every frame, transcribes all speech, reads on-screen text, tags sounds, and reports exactly what was and was not covered. Say \"video mode on\" to use it."
+}

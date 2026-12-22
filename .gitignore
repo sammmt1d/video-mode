@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+*.vx/
+bench/data/
+bench/work/
+.env*
