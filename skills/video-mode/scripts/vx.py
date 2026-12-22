@@ -4,6 +4,7 @@ Every decoded frame gets a row in frames.csv and every second of audio is swept,
 not represented in the output is listed in COVERAGE.md instead of being dropped silently.
 """
 import argparse, shlex, csv, difflib, hashlib, json, math, os, re, shutil, subprocess, sys, time
+from itertools import permutations
 from multiprocessing import get_context
 from pathlib import Path
 
@@ -480,7 +481,7 @@ def quiet_cuts(x, size):
         lo, hi = int(a + size * SR * .7), int(a + size * SR * 1.3); c = lo + int(np.argmin(e[lo:hi])); out.append((a / SR, c / SR)); a = c
     return out + [(a / SR, len(x) / SR)]
 
-def reconcile(A, B, again):
+def reconcile(A, B, again, lax=lambda t: False):
     """Join two hearings of the same sound. `again(start, end)` listens once more where they differ."""
     out, sure = [], lambda ws: sum(w[3] for w in ws) / len(ws)
     for op, a, b, c, d in difflib.SequenceMatcher(None, [bare(w[0]) for w in A], [bare(w[0]) for w in B], autojunk=False).get_opcodes():
@@ -493,7 +494,9 @@ def reconcile(A, B, again):
             return [k in hit for k in range(len(ws))]
         def take(ws, ok): return [[*w, not o and w[3] < -.35] for w, o in zip(ws, ok) if o or w[3] > -1.2]
         bx, by = backed(X), backed(Y)
-        if not X or not Y: out += take(Z, bx or by); continue
+        if not X or not Y:                              # heard in one pass only: needs the third hearing, or a whole confident phrase
+            ok = [o or w[3] > -1.2 and lax(w[1]) for w, o in zip(Z, bx or by)]; echo = lambda w: any(bare(o[0]) == bare(w[0]) and 0 < abs(o[1] - w[1]) < .7 for o in A + B if o is not w and o not in Z)
+            out += [[*w, False] for w, o in zip(Z, ok) if o and not echo(w)] if any(ok) or len(Z) < 3 else [[*w, True] for w in Z if w[3] > -.3]; continue
         if X[-1][2] <= Y[0][1] - .3 or Y[-1][2] <= X[0][1] - .3: out += take(X, bx) + take(Y, by); continue      # different moments, not rivals
         rx, ry = sum(bx) - .5 * len(X), sum(by) - .5 * len(Y); first = rx > ry if rx != ry else sure(X) >= sure(Y)
         pick, ok = (X, bx) if first else (Y, by); out += [[*w, not o and w[3] < -.35] for w, o in zip(pick, ok)]
@@ -532,34 +535,52 @@ def apart(L, x, s, e, who):
         return same > .6 * len(g) and loud(V[k], g[0][1], g[-1][2]) < loud(V[1 - k], g[0][1], g[-1][2])
     S = [[g for g in S[k] if not leak(k, g)] for k in (0, 1)]; out, given = [], []
     share = lambda g: {sp: sum(max(0, min(w[2] + s, q) - max(w[1] + s, p)) for w in g for p, q, z in who if z == sp) for sp in {z for _, _, z in who}}
-    faint = {id(g) for k in (0, 1) for g in S[k] if loud(V[k], g[0][1], g[-1][2]) < .35 * top[1 - k]}
+    faint = {id(g) for k in (0, 1) for g in S[k] if loud(V[k], g[0][1], g[-1][2]) < .28 * top[1 - k] and sum(w[3] for w in g) / len(g) < -.2}
     for g in sorted(S[0] + S[1], key=lambda g: -len(g)):     # name each phrase; two phrases at the same moment cannot be the same person
         h = {k: v for k, v in share(g).items() if v > 0}; busy = {sp for a, b, sp in given if min(b, g[-1][2]) - max(a, g[0][1]) > .3}; h = {k: v for k, v in h.items() if k not in busy} or h
         sp = max(h, key=h.get) if h else None; given.append((g[0][1], g[-1][2], sp)); out += [[w[0], w[1] + s, w[2] + s, w[3], w[3] < -.6, sp, id(g) in faint] for w in g]
     return sorted(out, key=lambda w: w[1])
 
+TWICE = False
+
 def transcribe(L, x, regions, who):
     """All words as [word, start, end, confidence, doubtful, speaker, faint background voice]."""
-    dur = len(x) / SR; even = None; win = overlaps(who, dur) if (MODELS / "convtasnet_sepnoisy_16k.onnx").exists() else []; past = []
+    dur = len(x) / SR; win = overlaps(who, dur) if (MODELS / "convtasnet_sepnoisy_16k.onnx").exists() else []; past = []
     def again(s, e):
-        if any(p + 1 <= s and e <= q - 1 for p, q in win): return []             # separated below instead
         for p, q, W in past:
             if p <= s - 1 and e + 1 <= q: return [w for w in W if s - 1.5 <= w[1] <= e + 1.5]
         p, q = max(0, s - 2.2), min(dur, e + 4); W = L.words(x, p, q); past.append((p, q, W)); return W
-    A = sorted((w for s, e in regions for w in L.words(x, max(0, s - .2), e + .2)), key=lambda w: w[1]); B = [w for s, e in quiet_cuts(x, 15) for w in L.words(x, s, e)]
-    W = reconcile(A, B, again); gaps = []
-    crammed = lambda k: (r := W[max(0, k - 2):k + 3]) and len(r) > 3 and r[-1][1] - r[0][1] < .075 * len(r)
-    voiced = lambda w: any(s - .2 <= w[1] <= e + .1 for s, e in regions)
-    W = [w for k, w in enumerate(W) if not (w[4] and (crammed(k) or not voiced(w)))]        # several words in no time at all, or in silence, are an echo of the engine
-    for s, e in regions:                                # voices with no words yet: listen to just that stretch, then with quiet parts lifted
-        t = s
-        for w in [w for w in W if w[2] > s and w[1] < e] + [[0, e, e]]:
-            if w[1] - t > .9 and not any(p <= t and w[1] <= q for p, q in win): gaps.append((t, w[1]))
-            t = max(t, w[2])
-    for s, e in gaps:
-        a, b = max(0, s - .3), min(dur, e + .3); inside = lambda ws: [w for w in ws if s - .1 <= (w[1] + w[2]) / 2 <= e + .1]
-        if even is None: even = level(x)
-        W += [w for w in reconcile(inside(L.words(x, a, b)), inside(L.words(even, max(0, a - .7), min(dur, b + .7))), lambda p, q: L.words(even, a, b)) if w[3] > -1.5]
+    loud = bursts(x)
+    def silent(W):                                      # a voice with no words: only where there is a distinct sound, because in plain pauses the engine invents words
+        out = []
+        for s, e in regions:
+            t = s
+            for w in [w for w in W if w[2] > s and w[1] < e] + [[0, e, e]]:
+                if w[1] - t > .9 and not any(p <= t and w[1] <= q for p, q in win):
+                    b = [(max(p, t), min(q, w[1])) for p, q in loud if p < w[1] and q > t]
+                    if sum(q - p for p, q in b) > max(.4, .4 * (w[1] - t)): out.append((b[0][0], b[-1][1]))
+                t = max(t, w[2])
+        return out
+    A = sorted((w for s, e in regions for w in L.words(x, max(0, s - .2), e + .2)), key=lambda w: w[1]); B, missing = [], silent(A)
+    for s, e in quiet_cuts(x, 15):                      # a second hearing with other cuts, for every stretch that is not clear-cut
+        near_ = [w for w in A if s <= (w[1] + w[2]) / 2 < e]
+        B += L.words(x, s, e) if TWICE or any(w[3] < -.5 for w in near_) or any(p < e and q > s for p, q in missing) or any(p < e and q > s for p, q in win) else [w[:] for w in near_]
+    crammed = lambda k: (r := W[max(0, k - 2):k + 3]) and len(r) > 3 and r[-1][1] - r[0][1] < .075 * len(r); voiced = lambda w: any(s - .2 <= w[1] <= e + .1 for s, e in regions)
+    W = reconcile(A, sorted(B, key=lambda w: w[1]), again, lambda t: any(p < t < q for p, q in win)); W = [w for k, w in enumerate(W) if not (w[4] and (crammed(k) or not voiced(w)))]        # several words in no time at all, or in silence, are an echo of the engine
+    gaps = silent(W)
+    for s, e in gaps:                                   # different cuts each time, because the cut is what makes the engine skip
+        def inside(ws): return [w for w in ws if s - .1 <= (w[1] + w[2]) / 2 <= e + .1]
+        def tries():
+            yield x, s - .3, e + .3
+            yield x, s - 2.5, e + 1.5
+            even = level(x[int(max(0, s - 5) * SR):int((e + 5) * SR)]); pad = np.zeros(int(max(0, s - 5) * SR), np.float32); even = np.concatenate([pad, even])
+            yield even, s - 1, e + 1
+            if e - s > 5: yield x, s - .2, (s + e) / 2 + .5; yield x, (s + e) / 2 - .5, e + .2
+        got = []
+        for v, a, b in tries():
+            new = [w for w in inside(L.words(v, max(0, a), min(dur, b))) if w[3] > -1.2 and not any(abs(w[1] - o[1]) < .25 for o in got)]; got += new
+            if sum(w[2] - w[1] for w in got) > .45 * (e - s): break
+        ok = len(got) >= 3 or any(w[3] > -.1 for w in got); W += [[*w, w[3] < -.35] for w in got] if ok else []
     W.sort(key=lambda w: w[1]); last = None
     for w in W: last = voice_at(who, w[1], w[2], last); w += [last, False]
     for s, e in win:
@@ -645,18 +666,67 @@ VOICE = {"Speech", "Male speech, man speaking", "Female speech, woman speaking",
 
 def voice_p(z): return max([p for n, p in z if n in VOICE] or [0.0])
 
-def diarize(x):
-    import sherpa_onnx as so
+def diarize(x, hop=2, near_=.33):
+    """Who speaks when: [(start, end, S1...)]. Overlapping ten-second windows are split into voices, each voice gets a voiceprint,
+    and voiceprints that sound alike become one speaker. Two people talking at once both appear."""
+    import onnxruntime as ort, sherpa_onnx as so
     seg, emb = MODELS / "sherpa-onnx-pyannote-segmentation-3-0/model.onnx", MODELS / "wespeaker_en_voxceleb_resnet34_LM.onnx"
     if not (seg.exists() and emb.exists()): return None
-    c = so.OfflineSpeakerDiarizationConfig(
-        segmentation=so.OfflineSpeakerSegmentationModelConfig(pyannote=so.OfflineSpeakerSegmentationPyannoteModelConfig(model=str(seg)), num_threads=threads()),
-        embedding=so.SpeakerEmbeddingExtractorConfig(model=str(emb), num_threads=threads()),
-        clustering=so.FastClusteringConfig(num_clusters=-1, threshold=0.8))
-    order, out = {}, []
-    for r in so.OfflineSpeakerDiarization(c).process(x).sort_by_start_time():
-        out.append((r.start, r.end, order.setdefault(r.speaker, f"S{len(order) + 1}")))
-    return out
+    o = ort.SessionOptions(); o.intra_op_num_threads = threads(); net = ort.InferenceSession(str(seg), o); name = net.get_inputs()[0].name
+    E = so.SpeakerEmbeddingExtractor(so.SpeakerEmbeddingExtractorConfig(model=str(emb), num_threads=threads())); W = 10 * SR; F = 589; step = 270 / SR; first = 991 / 2 / SR
+    combos = [(), (0,), (1,), (2,), (0, 1), (0, 2), (1, 2)]; T = int(len(x) / SR / step) + 2; starts = list(np.arange(0, max(.01, len(x) / SR - 10 + hop), hop)); parts, prints = [], []
+    for s in starts:
+        a = int(s * SR); w = np.pad(x[a:a + W], (0, max(0, W - len(x[a:a + W])))); best = net.run(None, {name: w[None, None].astype(np.float32)})[0][0].argmax(axis=1); on = np.zeros((len(best), 3), bool)
+        for c, who in enumerate(combos):
+            for k in who: on[best == c, k] = True
+        for k in range(3):
+            if on[:, k].sum() * step < .25: continue
+            alone = on[:, k] & (on.sum(axis=1) == 1); use = alone if alone.sum() * step > .6 else on[:, k]; idx = np.flatnonzero(np.repeat(use, 270)[:W]) + 495; idx = idx[idx + a < len(x)][:5 * SR]
+            if len(idx) < .25 * SR: continue
+            st = E.create_stream(); st.accept_waveform(SR, x[a + idx]); st.input_finished()
+            if not E.is_ready(st): continue
+            v = np.array(E.compute(st)); parts.append((round(s / step), on[:, k], float(alone.sum() * step), s)); prints.append(v / (np.linalg.norm(v) + 1e-9))
+    if not parts: return []
+    P = np.stack(prints); N = len(P); D = 1 - P @ P.T; solid = [i for i in range(N) if parts[i][2] >= 1.0] or list(range(N)); C = [[i] for i in solid]
+    while len(C) > 1:                                   # join the two most alike groups until none are alike enough
+        M = np.array([[D[np.ix_(a, b)].mean() if i < j else 9 for j, b in enumerate(C)] for i, a in enumerate(C)]); i, j = np.unravel_index(M.argmin(), M.shape)
+        if M[i, j] > 1 - near_: break
+        C[i] += C.pop(j)
+    lab = {i: c for c, g in enumerate(C) for i in g}; mid = [P[g].mean(axis=0) for g in C]
+    mid = [m / (np.linalg.norm(m) + 1e-9) for m in mid]; win_ = {}
+    for i in range(N): win_.setdefault(parts[i][3], []).append(i)
+    for g in win_.values():                             # voices told apart inside one window cannot be the same person
+        best = max(permutations([*range(len(C)), *[-1] * max(0, len(g) - len(C))], len(g)), key=lambda q: sum(float(P[i] @ mid[c]) if c >= 0 else 0 for i, c in zip(g, q))) if len(C) ** len(g) < 5000 else [lab.get(i, int(np.argmax([P[i] @ m for m in mid]))) for i in g]
+        for i, c in zip(g, best): lab[i] = c if c >= 0 else int(np.argmax([P[i] @ m for m in mid]))
+    act, seen, num = np.zeros((T + F, len(C))), np.zeros(T + F), np.zeros(T + F)
+    for s in starts: a = round(s / step); seen[a:a + F] += 1
+    by = {}
+    for i, (a, on, _, s) in enumerate(parts): by.setdefault((s, lab[i]), []).append((a, on)); num[a:a + F] += on
+    for (s, c), L in by.items(): act[L[0][0]:L[0][0] + F, c] += np.any([on for _, on in L], axis=0)
+    act /= np.maximum(seen, 1)[:, None]; num = np.round(num / np.maximum(seen, 1)).astype(int); out, order = [], {}
+    pick = np.zeros_like(act, bool)
+    for t in np.flatnonzero(num): 
+        for c in np.argsort(-act[t])[:num[t]]: pick[t, c] = act[t, c] > .2
+    for c in range(len(C)):
+        run_ = []
+        for t in np.flatnonzero(pick[:, c]):
+            if run_ and (t - run_[-1][1]) * step <= .5: run_[-1][1] = t
+            else: run_.append([t, t])
+        out += [(a * step + first, b * step + first + step, c) for a, b in run_ if (b - a) * step > .2]
+    return [(round(s, 3), round(min(e, len(x) / SR), 3), order.setdefault(c, f"S{len(order) + 1}")) for s, e, c in sorted(out)]
+
+def speech_regions(x, G):
+    """Where to listen for words: the voice detector, again with quiet parts lifted, and wherever the sound tagger hears a voice."""
+    dur = len(x) / SR; seg = vad_segments(x); free = lambda s, e: sum(max(0, min(e, q) - max(s, p)) for p, q in seg) < .2 * (e - s)
+    seg += [(s, e) for s, e in vad_segments(level(x)) if free(s, e)]; more = [(s, e) for s, e, L in (G or {}).get("events", []) if voice_p(L) >= .4]
+    t = np.zeros(int(dur * 10) + 2, bool)
+    for s, e in more: t[int(s * 10):int(e * 10) + 1] = True
+    for s, e in seg: t[max(0, int(s * 10) - 2):int(e * 10) + 3] = False
+    run_ = []
+    for i in np.flatnonzero(t):
+        if run_ and i - run_[-1][1] <= 3 and i - run_[-1][0] < 150: run_[-1][1] = i
+        else: run_.append([i, i])
+    return sorted(seg + [(a / 10, min(dur, (b + 1) / 10)) for a, b in run_ if b - a >= 4])
 
 def stage_audio(job, a):
     shutil.rmtree(job.p("audio"), ignore_errors=True); job.p("audio").mkdir()
@@ -686,13 +756,10 @@ def stage_audio(job, a):
         if rec is None and all((MODELS / m).exists() for m in ("silero_vad.onnx", "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8")): rec = Listener()
         if rec is None: T["problems"].append("speech model missing: speech was NOT transcribed")
         else:
-            seg = vad_segments(x); free = lambda s, e: sum(max(0, min(e, q) - max(s, p)) for p, q in seg) < 0.2 * (e - s)
-            seg += [(s, e) for s, e in vad_segments(level(x)) if free(s, e)]                 # whispers and background voices
-            voices = [(s, e) for s, e, L in (G or {}).get("events", []) if voice_p(L) >= .4]
-            seg += [(s, min(e, s + 20)) for s, e in voices if free(s, e)]                        # voices the detector skipped but the sound tagger heard
+            voices = [(s, e) for s, e, L in (G or {}).get("events", []) if voice_p(L) >= .4]; seg = speech_regions(x, G)
             t1 = time.time(); who = diarize(x); t2 = time.time()
             if who is None: T["problems"].append("speaker model missing")
-            W, both = transcribe(rec, x, sorted(seg), who); T["overlaps"] = [[round(s, 2), round(e, 2)] for s, e in both]; T["timing"] = dict(sounds_and_voice=round(t1 - t0, 1), speakers=round(t2 - t1, 1), words=round(time.time() - t2, 1), heard_seconds=round(rec.seconds, 1))
+            W, both = transcribe(rec, x, seg, who); T["overlaps"] = [[round(s, 2), round(e, 2)] for s, e in both]; T["timing"] = dict(sounds_and_voice=round(t1 - t0, 1), speakers=round(t2 - t1, 1), words=round(time.time() - t2, 1), heard_seconds=round(rec.seconds, 1))
             for L in to_lines(W):
                 s_, e_ = L[0][1], L[-1][2]; heard = max([voice_p(z.items()) for k, z in rows or [] if k < e_ and k + 1 > s_] or [0 if rows else 1]); text = " ".join(w[0] for w in L); u = text.lower().split(); loop = len(u) > 12 and len(set(u)) / len(u) < .3
                 T["speech"].append(dict(start=round(s_, 3), end=round(e_, 3), text=text, speaker=L[0][5], doubtful=[w[0] for w in L if w[4]], uncertain=bool(loop or sum(w[4] for w in L) > len(L) / 2), unlikely=heard < .1, background=L[0][6],
