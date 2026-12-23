@@ -962,7 +962,7 @@ def stage_text(job, a):
         for m in M:
             if m["id"] not in brief and m["id"] not in strong: continue
             b = m["box"]; lit = [n for n in W if m["last"] <= n < (m["gone_frame"] or T)][:2]
-            if any(L["score"] > .93 and covers(m["box"], L["box"]) > .5 for n in lit for k, v in got.items() if k[0] == n for L in v): continue
+            if m["id"] not in brief and any(L["score"] > .93 and covers(m["box"], L["box"]) > .5 for n in lit for k, v in got.items() if k[0] == n for L in v): continue
             px, py = max(.06, (b[2] - b[0]) * .25), max(.03, (b[3] - b[1]) * .3); r = (max(0, b[0] - px), max(0, b[1] - py), min(1, b[2] + px), min(1, b[3] + py))
             more += [((n, f"m{m['id']}"), path(n), r) for n in m["show"] if n >= m["first"]]
         read(more); t2 = time.time()
