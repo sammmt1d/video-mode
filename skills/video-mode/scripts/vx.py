@@ -3,7 +3,7 @@
 Every decoded frame gets a row in frames.csv and every second of audio is swept, so whatever is
 not represented in the output is listed in COVERAGE.md instead of being dropped silently.
 """
-import argparse, shlex, csv, difflib, hashlib, json, math, os, re, shutil, subprocess, sys, time
+import argparse, heapq, shlex, csv, difflib, hashlib, json, math, os, re, shutil, subprocess, sys, time
 from itertools import permutations
 from concurrent.futures import ThreadPoolExecutor
 from multiprocessing import get_context
@@ -238,7 +238,7 @@ def find_cuts(whole, fps):
         near = np.concatenate([whole[max(1, n - r):n], whole[n + 1:n + 1 + r]])
         if not len(near): cuts[n] = whole[n] > 12; continue
         big = near > .25 * near.max()                   # 30 fps material in a 60 fps file repeats frames; judge against the frames that do move
-        cuts[n] = whole[n] > max(12.0, 3.5 * float(np.median(near[big] if big.mean() > .3 else near)))
+        cuts[n] = whole[n] > max(12.0, 3.5 * float(np.median(near[big] if big.mean() > .3 else near))) or whole[n] > max(30.0, 2 * float(near.max()))      # second rule: from a calm shot into a lively one
     return cuts
 
 def find_events(maps, blinks, cuts, whole, fps):
@@ -322,16 +322,20 @@ def rank_events(ev, cuts, fps, T, size):
             if e["off"] - e["a"] >= max(2, round(fps / 12)): e["rank"] *= 1 + 2 * same
         e["norm"] = [round(e["box"][0] / size[0], 4), round(e["box"][1] / size[1], 4), round(e["box"][2] / size[0], 4), round(e["box"][3] / size[1], 4)]
 
+CROWD = .15
+
 def pick_closeups(ev, room, whole):
-    """The changes worth an enlarged picture, strongest first, within `room` tiles."""
-    out, used = [], 0
-    for e in sorted(ev, key=lambda e: -e["rank"]):
-        if e["rank"] < .8: break
+    """The changes worth an enlarged picture, strongest first, within `room` tiles. Every picture already given to the same half
+    second makes the next one there count for less, so that one restless passage cannot use up the room."""
+    out, used, spent = [], 0, []; heap = [(-e["rank"], i, 0) for i, e in enumerate(ev) if e["rank"] >= .8]; heapq.heapify(heap)
+    while heap:
+        _, i, known = heapq.heappop(heap); e = ev[i]; near = sum(abs(t - e["time"]) < .5 for t in spent)
+        if near > known: heapq.heappush(heap, (-e["rank"] / (1 + CROWD * near), i, near)); continue
         N = (e["norm"][2] - e["norm"][0]) * (e["norm"][3] - e["norm"][1])
         def shown(n): return any(n in o["show"] and covers(o["norm"], e["norm"]) > .8 and (o["norm"][2] - o["norm"][0]) * (o["norm"][3] - o["norm"][1]) < 4 * N for o in out)
         new = [n for n in e["show"] if not shown(n)]
         if e["at"] not in new and e["show"][-1] not in new: continue
-        if used + len(new) <= max(20, room): e["show"] = new; out.append(e); used += len(new)
+        if used + len(new) <= max(20, room): e["show"] = new; out.append(e); used += len(new); spent += [e["time"]] * len(new)
     return out
 
 def stage_frames(job, a):
@@ -431,22 +435,35 @@ def stage_sheets(job, a):
             index.append(dict(sheet=nm, start=times[part[0][3]], end=times[part[-1][3]], frames=[i[3] for i in part]))
             for i in part: views.append(dict(frame=i[3], box=i[4], sheet=nm))
         return w
-    items = []
-    for i, n in enumerate(whole):
-        hold = (times[whole[i + 1]] if i + 1 < len(whole) else fi["end"]) - times[n]
-        items.append((job.p("keep", f"f{n:07d}.jpg"), f"{ts(times[n])} s{shot_of[n]}" + (" CUT" if fr[n]["cut"] else "") + (f" +{hold:.1f}s" if hold >= 1.5 else ""), fr[n]["cut"], n, None))
-    tile = lay(items, "frames", 20, asp)
-    # close-ups of sudden changes that the whole frames do not already show clearly
+    tile = min(640, grid(min(20, len(whole)), asp)[0])
+    # Sudden changes the whole frames do not already show clearly get a close-up. A whole frame that is only there to fill time first
+    # slides a little to land on one, which costs no extra picture.
     seen, extra, read = set(whole), [], 0; lines = (jload(job.p("text.json")) or {}).get("lines", [])
     M_ = jload(job.p("moments.json")); M = [m for m in M_ if m["kept"]]
+    free = {n for n in whole[1:-1] if not fr[n]["cut"] and not fr[n + 1]["cut"]}
+    sides = lambda m: ((m["box"][2] - m["box"][0]) * tile, (m["box"][3] - m["box"][1]) * tile / asp)
+    shows = lambda m: seen & set(m["show"]) if m["last"] > m["first"] else {n for n in whole if m["first"] <= n < (m["gone_frame"] or m["last"] + max(2, fi["fps"]))}
+    mark = {}
+    def slide(ms):
+        for m in sorted(ms, key=lambda m: -m["strength"]):
+            if shows(m): free.difference_update(shows(m)); continue
+            best = min(((abs(n - q), i, q) for q in m["show"] if job.p("keep", f"f{q:07d}.jpg").exists() for i in range(1, len(whole) - 1) if (n := whole[i]) in free and whole[i - 1] < q < whole[i + 1] and shot_of[q] == shot_of[n]
+                         and abs(n - q) <= .5 * (whole[i + 1] - whole[i - 1])), default=None)
+            if best: free.discard(whole[best[1]]); seen.discard(whole[best[1]]); whole[best[1]] = best[2]; seen.add(best[2]); mark[best[2]] = f" m{m['id']}"
+    slide([m for m in M if m["strength"] >= .8 and max(sides(m)) >= 70])
     for m in M:
-        b = m["box"]; big = max((b[2] - b[0]) * tile, (b[3] - b[1]) * tile / asp)
-        shown = seen & set(m["show"]) if m["last"] > m["first"] else [n for n in whole if m["first"] <= n < (m["gone_frame"] or m["last"] + max(2, fi["fps"]))]
-        if shown and big >= 70: continue
+        big = max(sides(m)); b = m["box"]
+        if shows(m) and big >= 70: continue
         if any(L["score"] > .93 and L["frames"][0] <= m["show"][-1] <= L["frames"][1] and covers(b, L["box"]) > .5 and covers([L["box"][0] - .04, L["box"][1] - .03, L["box"][2] + .04, L["box"][3] + .03], b) > .6 for L in lines): read += 1; continue
         if m["undo_of"] is not None and M_[m["undo_of"]]["strength"] >= .8: continue        # its appearance is pictured; "for 12f" says when it went
         extra.append(dict(m, rank=m["strength"], norm=m["box"]))
-    pick = pick_closeups(extra, len(whole), whole)
+    pick = pick_closeups(extra, len(whole), whole); done = {m["id"] for m in pick}
+    slide([m for m in extra if m["id"] not in done and m["strength"] >= .6 and min(sides(m)) >= 16])
+    items = []
+    for i, n in enumerate(whole):
+        hold = (times[whole[i + 1]] if i + 1 < len(whole) else fi["end"]) - times[n]
+        items.append((job.p("keep", f"f{n:07d}.jpg"), f"{ts(times[n])} s{shot_of[n]}" + (" CUT" if fr[n]["cut"] else "") + (f" +{hold:.1f}s" if hold >= 1.5 else "") + mark.get(n, ""), fr[n]["cut"], n, None))
+    lay(items, "frames", 20, asp)
     items = []
     for m in sorted(pick, key=lambda m: m["first"]):
         dur = (m["gone_frame"] - m["first"]) if m["gone_frame"] else None
@@ -455,7 +472,7 @@ def stage_sheets(job, a):
             items.append(((lambda n=n, m=m: close_up(frame_at(job, n), m["box"])), f"{ts(times[n])}{note} m{m['id']}", dur is not None and dur <= 6, n, m["box"]))
     if items: lay(items, "closeups", 30, 1.25)
     jsave(job.p("sheets.json"), index); jsave(job.p("views.json"), views)
-    fi.update(whole_shown=len(whole), closeups=len(items), moments_not_pictured=sum(m["strength"] >= .8 for m in extra) - len(pick), moments_read=read); jsave(job.p("frames.json"), fi)
+    fi.update(whole_shown=len(whole), closeups=len(items), moments_not_pictured=sum(m["strength"] >= .8 and m["id"] not in done and not shows(m) for m in extra), moments_read=read); jsave(job.p("frames.json"), fi)
     if job.p("review.json").exists(): job.p("review.json").unlink()     # notes belong to the sheets they were made from
     log(f"  {len(index)} sheet(s): {len(whole)} whole frames, {len(items)} close-ups")
 
