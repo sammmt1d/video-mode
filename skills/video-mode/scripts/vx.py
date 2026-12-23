@@ -331,7 +331,7 @@ def stage_frames(job, a):
     cuts = find_cuts(whole, fps); ev = find_events(maps, blinks, cuts, whole, fps); gh, gw = maps.shape[1:]
     want = look_budget(end); picks, read = choose_frames(whole, times, cuts, want); rank_events(ev, cuts, fps, T, (gw, gh))
     for e in ev: e["time"] = round(float(times[e["a"]]), 4); e["gone"] = round(float(times[e["off"]]), 4) if e.get("off", T) < T else None
-    real = sorted(ev, key=lambda e: -e["rank"])[:4 * want]; keep = sorted(set(picks) | set(read) | {n for e in real for n in e["show"]})
+    real = sorted(ev, key=lambda e: -e["rank"])[:4 * want]; keep = sorted(set(picks) | set(read) | {n for e in real for n in (*e["show"], e["a"])})
     shutil.rmtree(job.p("keep"), ignore_errors=True); job.p("keep").mkdir(); extract(job, keep, job.p("keep"), "jpg")
     with open(job.p("frames.csv"), "w", newline="") as f:
         w = csv.writer(f); w.writerow("frame time hash cut change camera_x camera_y busiest_region motion".split())
@@ -534,7 +534,7 @@ class Listener:
             v = v[:len(c)]; c_ = c[:len(v)]; out.append((v * float(np.dot(v, c_) / (np.dot(v, v) + 1e-9))).astype(np.float32))
         return out
 
-bare = lambda w: re.sub(r"[^\w']", "", w.lower())
+bare = lambda w: re.sub(r"[^\w']", "", w.lower())           # a word without case and punctuation
 
 def quiet_cuts(x, size):
     """Pieces of about `size` seconds, cut at the quietest points."""
@@ -952,7 +952,12 @@ def stage_text(job, a):
             for key, r, err in pool.imap_unordered(_ocr_one, tasks, chunksize=1):
                 if err: fails.append(dict(frame=key[0], error=err))
                 got[key] = r or []
-        read(tasks); t1 = time.time(); more = []; brief = {m["id"] for m in M if m["kept"] and m["gone_frame"] and not any(m["last"] <= w < m["gone_frame"] for w in W)}
+        read(tasks); t1 = time.time(); more = []; brief = set()
+        for m in M:                                     # what a whole-frame reading cannot have caught: gone, changed again, or come and gone within one change before the next reading
+            if not m["kept"]: continue
+            gone = min([m["gone_frame"] or T] + [q["first"] for q in M if m["last"] < q["first"] < (m["gone_frame"] or T) and covers(q["box"], m["box"]) > .5])
+            if not any(m["last"] <= w < gone for w in W) or m["first"] < m["last"] and not any(m["first"] <= w < m["last"] for w in W): brief.add(m["id"])
+            if gone - m["first"] <= 3: m["show"] = sorted({m["first"], *m["show"]})                       # so short that the settled picture may already be the next thing
         strong = {m["id"] for m in sorted((m for m in M if m["kept"] and m["id"] not in brief), key=lambda m: -m["strength"])[:round(TEXT_LOOKS * len(fi["whole"]))]}
         for m in M:
             if m["id"] not in brief and m["id"] not in strong: continue
@@ -1041,7 +1046,7 @@ def events(job):
     tr = jload(job.p("audio.json")) or []
     for T in tr:
         k = f"[track {T['track']}]" if len(tr) > 1 else ""
-        ev += [(s["start"], s["end"], "SPEECH" + k, (f"{s['speaker']}: " if s["speaker"] else "") + s["text"] + (" [faint background voice, unsure]" if s.get("background") else " [unverified]" if s["unlikely"] else " [uncertain]" if s["uncertain"] else f" [unsure: {', '.join(s['doubtful'])}]" if s["doubtful"] else "")) for s in T["speech"]]
+        ev += [(s["start"], s["end"], "SPEECH" + k, (f"{s['speaker']}: " if s["speaker"] else "") + s["text"] + (" [faint background voice, unsure]" if s.get("background") else " [unverified]" if s["unlikely"] else " [uncertain]" if s["uncertain"] else f" [unsure: {', '.join(s['doubtful'])}]" if s["doubtful"] else "") + "".join(f' [caption; heard unclearly as "{p}"]' if len(s["from_captions"]) == 1 else f' ["{q}" from caption, heard unclearly as "{p}"]' for p, q in s.get("from_captions", []))) for s in T["speech"]]
         ev += [(p, q, "SPEECH" + k, "[voice heard, no words recognised]") for p, q in T.get("wordless", [])]
         by = {}
         for q in T["sounds"]: by.setdefault(q["group"], []).append(q)
@@ -1065,25 +1070,57 @@ def events(job):
     rank = dict(CHAPTER=0, CUT=1, SEEN=2)
     return sorted(ev, key=lambda e: (round(e[0], 3), rank.get(e[2], 3)))
 
+def captions(T, lines):
+    """The on-screen lines that are captions of the speech: those that repeat what is being said, and others at the same place and size.
+    Each gets the number of the spoken line it repeats."""
+    mid = lambda L: ((L["box"][1] + L["box"][3]) / 2, L["box"][3] - L["box"][1], (L["box"][0] + L["box"][2]) / 2); sure = []
+    for L in T:
+        w = [bare(k) for k in L["text"].split() if bare(k)]; best = (0, None)
+        for k, S in enumerate(lines):
+            if L["start"] > S["end"] + .6 or L["end"] < S["start"] - .6: continue
+            best = max(best, (sum(m.size for m in difflib.SequenceMatcher(None, w, [bare(q[0]) for q in S["words"]], autojunk=False).get_matching_blocks()), -k), key=lambda v: v[0])
+        if w and best[0] >= .6 * len(w):
+            L["of"] = -best[1]
+            if best[0] >= 2: sure.append((*mid(L), best[0]))
+    if len(sure) < 2 and sum(n for *_, n in sure) < 4: return []
+    x = sorted(q[2] for q in sure); x = x[len(x) // 2] if x[-1] - x[0] < .05 and len(x) > 2 else None               # all centred on the same spot
+    like = [L for L in T if any(abs(mid(L)[0] - y) < .02 and .7 < mid(L)[1] / h < 1.4 for y, h, *_ in sure) and (x is None or abs(mid(L)[2] - x) < .05)]
+    return [L for L in like if sum(abs(Q["start"] - L["start"]) < .05 and Q not in like for Q in T) < 2]       # not one row of a sign or a title page
+
 def cross_check(job):
-    """Compare what was said with captions on screen at the same moment. Unsure words take the caption's spelling; other
+    """Compare what was said with its captions. Words heard unclearly take the caption's wording, and the line says so; other
     differences are returned for a look, as (time, heard, on screen)."""
     X, A, out = jload(job.p("text.json")), jload(job.p("audio.json")), []
     if not X or not A: return out
-    T = [L for L in X["lines"] if L["score"] > .8 and len(L["text"]) > 2]
-    for S in (s for t in A for s in t["speech"]):
-        near_ = [L for L in T if L["start"] < S["end"] + .6 and L["end"] > S["start"] - .6]; C = [w for L in sorted(near_, key=lambda L: (L["start"], L["box"][1], L["box"][0])) for w in L["text"].split() if bare(w)]
-        if len(C) < 2: continue
-        W = S["words"]; ops = difflib.SequenceMatcher(None, [bare(w[0]) for w in W], [bare(c) for c in C], autojunk=False).get_opcodes()
-        if sum(b - a for op, a, b, _, _ in ops if op == "equal") < max(2, .4 * len(W)): continue        # those are not captions of this line
+    T = sorted((L for L in X["lines"] if L["score"] > .8 and len(L["text"]) > 2 and "part_of" not in L), key=lambda L: (L["start"], L["box"][1], L["box"][0]))
+    lines = [s for t in A for s in t["speech"]]; T = captions(T, lines)
+    for k, S in enumerate(lines if T else []):
+        W = S["words"]; C = [(w, L["start"], L["end"]) for L in T if L.get("of", k) == k and L["start"] < S["end"] + .6 and L["end"] > S["start"] - .6 for w in L["text"].split() if bare(w)]
+        if not C or not W: continue
+        ops = difflib.SequenceMatcher(None, [bare(w[0]) for w in W], [bare(c[0]) for c in C], autojunk=False).get_opcodes(); same = sum(b - a for op, a, b, _, _ in ops if op == "equal"); put = []
+        if same < .3 * len(W):
+            K = [c for c in C if min(c[2], S["end"]) - max(c[1], S["start"]) > .4]; all_ = "".join(bare(w) for L in T if L["start"] < S["end"] + 2 and L["end"] > S["start"] - 2 for w in L["text"].split())
+            m = sum(q.size for q in difflib.SequenceMatcher(None, "".join(bare(w[0]) for w in W), all_, autojunk=False).get_matching_blocks() if q.size > 3)
+            if len(K) > 1 and not S.get("background") and m < .5 * sum(len(bare(w[0])) for w in W): out.append((S["start"], S["text"], " ".join(c[0] for c in K)))
+            continue
         for op, a, b, c, d in ops:
-            if op != "replace" or b - a != d - c: continue
-            for w, k in zip(W[a:b], C[c:d]):
-                if re.search(r"\d", w[0] + k) or difflib.SequenceMatcher(None, bare(w[0]), bare(k)).ratio() < .45: continue
-                if w[3] < -.2 or w[0] in S["doubtful"]:
-                    old = w[0]; tail = re.search(r"\W*$", old).group(); w[0] = re.sub(r"\W+$", "", k.capitalize() if k.isupper() and old[:1].isupper() else k.lower() if k.isupper() else k) + tail
-                    S.setdefault("spelled_from_screen", []).append([old, w[0]]); S["doubtful"] = [q for q in S["doubtful"] if q != old]
-                else: out.append((w[1], w[0], k))
+            if op == "equal": S["doubtful"] = [q for q in S["doubtful"] if q not in [w[0] for w in W[a:b]]]; continue
+            t0, t1 = (W[a][1], W[b - 1][2]) if b > a else (0, 0); low = [w[3] for w in W[a:b]]; K = [w for w, p, q in C[c:d] if p < t1 + .35 and q > t0 - .1]
+            if not low: continue
+            if op == "delete" or not K:
+                if b - a == 1 and low[0] < -.3 and W[a][0] not in S["doubtful"]: S["doubtful"].append(W[a][0])       # heard faintly, and the caption does not have it
+                continue
+            heard, seen = " ".join(w[0] for w in W[a:b]), " ".join(K)
+            if bare(heard) in bare(seen): continue                                        # only the spacing differs, or the next caption is already up
+            alike = difflib.SequenceMatcher(None, bare(heard), bare(seen)).ratio()
+            if not re.search(r"\d", heard + seen) and len(K) <= b - a + 3 and (min(low) < -.5 and sum(low) / len(low) < -.15 or min(low) < -.2 and alike >= .45): put.append((a, b, K))
+            elif alike < .9 and (b - a == d - c or min(low) < -.1): out.append((W[a][1], heard, seen))
+        for a, b, K in reversed(put):
+            old = W[a:b]; s, e = old[0][1], old[-1][2]; tail = re.search(r"[.,!?;:]*$", old[-1][0]).group(); caps = all(k.isupper() for k in K); K = [k.lower() for k in K] if caps else K
+            if caps and old[0][0][:1].isupper(): K[0] = K[0][:1].upper() + K[0][1:]
+            K[-1] = re.sub(r"[.,!?;:]+$", "", K[-1]) + tail; W[a:b] = [[k, round(s + i * (e - s) / len(K), 3), round(s + (i + 1) * (e - s) / len(K), 3), -.2, *old[0][4:]] for i, k in enumerate(K)]
+            S["doubtful"] = [q for q in S["doubtful"] if q not in [w[0] for w in old]]
+            S.setdefault("from_captions", []).insert(0, [" ".join(w[0] for w in old), " ".join(K)])
         S["text"] = " ".join(w[0] for w in W)
     jsave(job.p("audio.json"), A); return out
 

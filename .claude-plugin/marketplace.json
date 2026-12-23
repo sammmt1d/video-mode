@@ -1,0 +1,5 @@
+{
+  "name": "video-mode",
+  "owner": { "name": "video-mode" },
+  "plugins": [{ "name": "video-mode", "source": "./", "description": "Lets Claude watch and listen to short English videos (up to 3 minutes)." }]
+}

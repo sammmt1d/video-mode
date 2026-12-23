@@ -43,6 +43,16 @@ def picture(name, d):
     if false: print("           false:", false[:8])
     return dict(clip=name, events=n, seen=sum(r["seen"] for r in rows), texts=len(rd), read=sum(r["read"] for r in rd), false_text=len(false))
 
+def camera(name, d):
+    """Was each known camera move reported in the right direction, and nothing in the still shots?"""
+    T = json.loads((C / f"{name}.json").read_text()); L = json.loads((d / "frames.json").read_text())["camera"]; ok, bad = 0, []
+    say = dict(right="right", left="left", up="up", down="down", clockwise="clockwise", anticlockwise="anticlockwise"); say.update({"in": "in", "out": "out"})
+    for m in T["moves"]:
+        got = " ".join(w for a, b, w in L if min(b, m["end"]) - max(a, m["start"]) > .5); words = set(re.findall(r"[a-z]+", re.sub(r"\(.*?\)", "", got))) & set(say.values())
+        if words == (set() if m["move"] == "still" else {say[m["move"]]}): ok += 1
+        else: bad.append((m["start"], m["move"], got))
+    print(f"{name:20} camera moves right {ok}/{len(T['moves'])}", bad); return ok
+
 def sounds(name, d):
     """Was each everyday sound named (or a close synonym), and when did it start?"""
     from soundmap import OK, PAR
@@ -83,6 +93,7 @@ if __name__ == "__main__":
     if "--sounds" in sys.argv:
         R = Path(sys.argv[1]); O = [sounds(c, R / f"{c}.vx") for c in sys.argv[2:] if c[0] != "-" and (R / f"{c}.vx/audio.json").exists()]
         print("TOTAL sounds named", sum(o["named"] for o in O), "/", sum(o["sounds"] for o in O), " wrong labels", sum(o["wrong"] for o in O)); sys.exit()
+    if "--camera" in sys.argv: camera(sys.argv[2], Path(sys.argv[1]) / f"{sys.argv[2]}.vx"); sys.exit()
     if "--speech" in sys.argv:
         R = Path(sys.argv[1]); O = [speech(c, R / f"{c}.vx") for c in sys.argv[2:] if c[0] != "-" and (R / f"{c}.vx/audio.json").exists()]
         n = sum(o["words"] for o in O); print(f"TOTAL missed {100 * sum(o['missed'] for o in O) / n:.1f}%  false {100 * sum(o['false'] for o in O) / n:.1f}%  of {n} words"); sys.exit()

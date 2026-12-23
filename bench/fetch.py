@@ -66,4 +66,21 @@ def main():
     man["esc"] = S; print("esc", len(S))
     (D / "manifest.json").write_text(json.dumps(man, indent=1, ensure_ascii=False))
 
-main()
+def real():
+    """Real footage: a public-domain film for the mixed clips, and randomly drawn MotionBench questions (seed, count) whose official
+    answers are kept in a separate file so that they can be answered blind."""
+    import random, subprocess
+    f = D / "film/duck.mp4"; f.parent.mkdir(exist_ok=True)
+    if not f.exists(): subprocess.run(["curl", "-sfL", "-o", str(f), "https://archive.org/download/gov.ntis.ava11109vnb1/" + "ava11109vnb1.mp4"], check=True)
+    base = "https://huggingface.co/datasets/zai-org/MotionBench/resolve/main/MotionBench/"; m = D / "mb"; m.mkdir(exist_ok=True)
+    if not (m / "meta.jsonl").exists(): get(base + "video_info.meta.jsonl", m / "meta.jsonl")
+    seed, n = int(sys.argv[2]), int(sys.argv[3]); L = [json.loads(l) for l in open(m / "meta.jsonl")]; r = random.Random(seed); o = m / f"seed{seed}"; o.mkdir(exist_ok=True)
+    pool = [(l["question_type"], l["video_path"], q["question"], q["answer"]) for l in L for q in l["qa"] if q.get("answer") != "NA"]; ask, key = {}, {}
+    kinds = sorted({p[0] for p in pool}); picks = [r.choice([p for p in pool if p[0] == kinds[i % len(kinds)]]) for i in range(n)]
+    for i, (k, p, q, a) in enumerate(picks):
+        for d in ("public-dataset/", "self-collected/"):
+            if subprocess.run(["curl", "-sfL", "-m", "90", "-o", str(o / f"q{i:02d}.mp4"), base + d + p]).returncode == 0: ask[f"q{i:02d}"], key[f"q{i:02d}"] = dict(kind=k, question=q), a; break
+    (o / "questions.json").write_text(json.dumps(ask, indent=1)); (o / "official.json").write_text(json.dumps(key)); print(len(ask), "questions in", o)
+
+real() if sys.argv[1:2] == ["real"] else main()          # fetch.py            speech and sounds
+                                                         # fetch.py real 7 10   film, and 10 MotionBench questions drawn with seed 7

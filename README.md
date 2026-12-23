@@ -1,0 +1,40 @@
+# Video Mode
+
+A Claude Code plugin that lets Claude take in short English videos (1 second to 3 minutes) from an uploaded file or a link.
+
+Say **"video mode on"**, give a video, ask anything about it. **"Video mode off"** stops it. There are no settings.
+
+## What it does
+
+Claude cannot play video, so this turns one into pictures, text and times:
+
+| Part | How |
+|---|---|
+| Every frame | Decoded and compared region by region with camera movement removed, so a one-frame flash or a small moving object stands out |
+| What Claude looks at | Whole frames (closer together when more happens) and enlarged close-ups of abrupt changes; any stretch can be opened frame by frame |
+| On-screen text | Read in whole frames and in every change too brief for them, with exact start and end |
+| Speech | English engine; unclear stretches are heard again with other cuts, people talking at once are pulled apart, unsure words are marked |
+| Speakers | Voices grouped as S1, S2 ... |
+| Sounds | About 500 everyday kinds, with start times |
+| Camera | Measured direction, zoom and turning |
+| Follow-ups | Everything is kept in one folder and reused |
+
+Everything runs on the machine Claude Code runs on, with free tools. Nothing is sent to other services; a link is only downloaded.
+
+## Install
+
+Add the plugin (`video-mode.plugin`, or this repository) in Claude Code. The first video installs the tools into `~/.cache/video-mode`
+(about 1.4 GB). Needs Linux or macOS, Python 3.10+, and ffmpeg.
+
+## Folders
+
+- `skills/video-mode/SKILL.md` instructions Claude follows
+- `skills/video-mode/scripts/vx.py` the tool; `setup.sh` the installer
+- `bench/` benchmark: `fetch.py` (samples), `make.py` (clips with known answers), `go.sh` (run), `score.py` (score), `formats.py` (file formats)
+- `docs/RESULTS.md` measured results, known limits and decisions
+
+## Rebuild the plugin file
+
+```bash
+bash build.sh
+```
