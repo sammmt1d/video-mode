@@ -1277,7 +1277,9 @@ def cmd_run(a):
         if snd and snd.is_alive(): snd.terminate()
     if todo: jsave(job.p("conflicts.json"), cross_check(job))
     print(build(job)); print(f"Output folder: {out.resolve()}")
-    sh = [s["sheet"] for s in jload(job.p("sheets.json")) or []]; print("Now read: timeline.md" + (" and every picture in sheets/: " + ", ".join(f"{n}.jpg" for n in sh) if sh else ""))
+    sh = [s["sheet"] for s in jload(job.p("sheets.json")) or []]; left = [n for n in sh if n not in (jload(job.p("review.json")) or {})]
+    if sh and not left: return print("Every picture was viewed before and the notes are on the timeline (SEEN): read timeline.md, and open a strip or frame only for a new detail.")
+    sh = left; print("Now read: timeline.md" + (" and every picture in sheets/: " + ", ".join(f"{n}.jpg" for n in sh) if sh else ""))
 
 def nearest(fr, spec):
     if str(spec).startswith("#"): return min(int(spec[1:]), len(fr) - 1)
