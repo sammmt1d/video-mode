@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# First-use install, about 0.9 GB: Python packages from PyPI; free speech, sound and voice models from Hugging Face, with the
+# First-use install, about 1.4 GB: Python packages from PyPI; free speech, sound and voice models from Hugging Face, with the
 # sherpa-onnx GitHub releases as a second source. Everything is fetched at the same time and checked against a pinned checksum.
 # Safe to re-run. A model that cannot be fetched is reported and skipped; vx.py then lists it as a coverage gap.
 set -uo pipefail

@@ -189,8 +189,18 @@ def camera_step(a, b, sure=.4):
     if np.ptp(r[:, 0]) < .5 * w or np.ptp(r[:, 1]) < .35 * h: return None               # only one object agrees, not the scene
     return -(c[0] / w - .5), -(c[1] / h - .5), math.log(max(1e-3, math.hypot(M[0, 0], M[1, 0]))), math.degrees(math.atan2(-M[1, 0], M[0, 0]))
 
-def camera_moves(cam, times, cuts):
-    """[(start, end, words)] for every stretch in which the view keeps going one way, plus shaking."""
+def camera_gaps(cam, times, cuts, whole):
+    """Stretches in which most of the picture changes but no movement could be measured: whip pans, spins, heavy blur."""
+    G = []
+    for a, b, m in cam:
+        if m or cuts[a + 1:b + 1].any() or np.median(whole[a + 1:b + 1]) < 12: continue
+        if G and a <= G[-1][1] + 1: G[-1][1] = b
+        else: G.append([a, b])
+    return [(float(times[a]), float(times[b])) for a, b in G if times[b] - times[a] >= .2]
+
+def camera_moves(cam, times, cuts, whole):
+    """[(start, end, words)] for every stretch in which the view keeps going one way, plus shaking and what could not be measured."""
+    gaps = camera_gaps(cam, times, cuts, whole)
     names = ((("left", "right"), .05, "moves {}"), (("up", "down"), .06, "tilts/moves {}"), (("out", "in"), .06, "zooms/moves {}"), (("anticlockwise", "clockwise"), 4, "turns {}")); out = []
     shots = [0, *np.flatnonzero(cuts).tolist(), len(times)]
     for p, q in zip(shots, shots[1:]):
@@ -204,7 +214,7 @@ def camera_moves(cam, times, cuts):
             v = A[:, i]; sm = np.array([v[np.abs((t0 + t1) / 2 - (x + y) / 2) <= .35].mean() for x, y in zip(t0, t1)]); run_ = []
             for k in range(len(v)):                     # a run ends when the direction turns or the view rests
                 go = 0 if abs(sm[k]) < .15 * enough * (t1[k] - t0[k]) else int(np.sign(sm[k]))
-                if run_ and run_[-1][2] == go and t0[k] - t1[run_[-1][1]] < .5: run_[-1][1] = k
+                if run_ and run_[-1][2] == go and t0[k] - t1[run_[-1][1]] < .5 and not any(p_ < t0[k] and q_ > t1[run_[-1][1]] for p_, q_ in gaps): run_[-1][1] = k
                 else: run_.append([k, k, go])
             for a, b, go in run_:
                 total = float(v[a:b + 1].sum())
@@ -220,7 +230,7 @@ def camera_moves(cam, times, cuts):
         jit = np.abs(np.diff(A[:, :2], axis=0)).sum(axis=1)
         jit = jit / np.maximum(1e-3, np.diff((t0 + t1) / 2)) / 10
         if len(jit) > 6 and np.median(jit) > .012: out.append((float(t0[0]), float(t1[-1]), "shakes (hand-held)"))
-    return sorted(out)
+    return sorted(out + [(a, b, "moves or turns too fast or blurred to measure; look at a strip for the direction") for a, b in gaps])
 
 def find_cuts(whole, fps):
     cuts, r = np.zeros(len(whole), bool), max(12, round(.4 * fps))
@@ -338,7 +348,7 @@ def stage_frames(job, a):
         for i, (t, _, h) in enumerate(meta): w.writerow([i, f"{t:.6f}", h, int(cuts[i]), f"{whole[i]:.2f}", f"{moves[i][0]:.1f}", f"{moves[i][1]:.1f}", int(maps[i].max()), f"{maps[i].mean():.2f}"])
     chosen = {id(e) for e in real}
     jsave(job.p("moments.json"), [dict(id=i, time=e["time"], first=e["a"], last=e["b"], gone=e["gone"], gone_frame=e.get("off"), box=e["norm"], strength=round(e["rank"], 2), show=e["show"], at=e["at"], undo_of=e.get("was"), kept=id(e) in chosen) for i, e in enumerate(ev)])
-    jsave(job.p("frames.json"), dict(camera=[(round(p, 3), round(q, 3), w) for p, q, w in camera_moves(cam, times, cuts)], decoded=T, packets=job.video["packets"], unique=len({m[2] for m in meta}), whole=picks, read=read, kept=len(keep), cuts=int(cuts.sum()), moments=len(ev), moments_kept=len(real), end=end, fps=round(fps, 3),
+    jsave(job.p("frames.json"), dict(camera=[(round(p, 3), round(q, 3), w) for p, q, w in camera_moves(cam, times, cuts, whole)], decoded=T, packets=job.video["packets"], unique=len({m[2] for m in meta}), whole=picks, read=read, kept=len(keep), cuts=int(cuts.sum()), moments=len(ev), moments_kept=len(real), end=end, fps=round(fps, 3),
                                      decode_errors=sum(1 for _ in open(job.p("decode_errors.log")))))
     log(f"  {T} frames checked in {time.time() - t0:.1f}s: {int(cuts.sum())} cuts, {len(real)} sudden changes, {len(keep)} frames kept")
 
@@ -1305,6 +1315,7 @@ def cmd_strip(a):
     if a.crop:
         for p in tmp.iterdir(): im = cut_out(Image.open(p), a.crop); asp = im.width / im.height; im.save(p, quality=95)
         zoom = "_" + a.crop.replace(",", "-")
+    if a.per_sheet < len(ns) <= 1.25 * a.per_sheet: a.per_sheet = len(ns)          # a few frames over is no reason for a second sheet
     w, cols, _ = grid(min(a.per_sheet, len(ns)), asp); h = round(w / asp)
     for k in range(0, len(ns), a.per_sheet):
         o = d / f"strip_{ns[k]:07d}-{ns[min(k + a.per_sheet, len(ns)) - 1]:07d}{zoom}.jpg"

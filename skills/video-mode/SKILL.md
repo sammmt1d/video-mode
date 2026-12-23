@@ -31,10 +31,12 @@ For follow-ups use the same folder: `timeline.md` and `vx find` first, then `str
 
 - Say only what a frame, a reading or a transcript line shows. If two frames leave a gap that matters, open the strip. If it still cannot be settled, say what is uncertain and why.
 - State direction (left/right as seen on screen), order, counts and which hand only after checking them on a strip.
-- Camera movement: take it from the `CAMERA` lines, or compare a fixed background object in two frames. Never guess it from the subject's own movement. When the camera moves left, the scenery slides right.
-- Counting: first decide exactly what counts as one (one hop, one item picked up, one turn). Then list each one with its time from a strip and count the list. If the question can be read two ways, give both counts.
+- Camera movement: take it from the `CAMERA` lines, or compare a fixed background object in two frames. Never guess it from the subject's own movement. When the camera moves left, the scenery slides right. A `CAMERA` line saying "too fast or blurred to measure" marks a swing or turn: open a strip there. When near things slide much faster than far ones, the camera is travelling sideways or round the subject; the lines then describe the background only.
+- Order of actions: write your own list from the first frame to the last before you look at any suggested answers. The first and last entries must match the first and last frames; a pose held at the start is not yet an action.
+- Counting: first decide exactly what counts as one (one hop, one item put in, one turn); a one-off step before or after is not a repeat. Then list each one with its time from a strip and count the list. If the question can be read two ways, give both counts.
 - Name both sources when they disagree ("the caption says 5, the speaker says 4").
 - `[unsure: ...]`, `[uncertain]`, `[unverified]` and `[faint background voice, unsure]` lines are not facts. Unusual names are the most likely thing to be misspelled; prefer a spelling seen on screen.
+- `[caption; heard unclearly as "..."]` means the sound was unclear and the wording comes from the caption on screen.
 - S1, S2 are voices, not identities. Use a name only if the video or its post gives it. Do not identify real people from face or voice.
 - Sound labels are estimates; describe the sound together with what is seen at that moment.
 - Never claim perfection or that every frame was watched. The coverage summary printed at the end says what was and was not covered.
