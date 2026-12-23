@@ -849,7 +849,7 @@ def stage_audio(job, a):
 # ---------- stage: on-screen text ----------
 _ocr = None
 def _ocr_init(size):
-    global _ocr
+    global _ocr, _any_text
     cpu = Path("/proc/cpuinfo").read_text() if Path("/proc/cpuinfo").exists() else ""
     import logging; logging.disable(logging.CRITICAL)
     from rapidocr import EngineType, RapidOCR
@@ -859,7 +859,11 @@ def _ocr_init(size):
                            "EngineConfig.onnxruntime.intra_op_num_threads": 1, "EngineConfig.openvino.inference_num_threads": 1,
                            "EngineConfig.openvino.enable_cpu_pinning": False,       # otherwise every reader process sits on the same core
                            "EngineConfig.openvino.inference_precision_hint": "bf16" if "amx_bf16" in cpu else "f32"})
-    _ocr = lambda im: eng(im, use_cls=False)
+    eng._load_rec_model() if hasattr(eng, "_load_rec_model") else None; rec = getattr(eng, "text_rec", None)
+    if hasattr(rec, "resize_norm_img") and hasattr(rec, "rec_batch_num"):       # a few fixed line widths: every new size makes the engine prepare itself again, at five times the cost of reading
+        rec.rec_batch_num, fit = 1, rec.resize_norm_img; rec.resize_norm_img = lambda im, r: fit(im, next((w / 48 for w in (320, 400, 480, 640, 800, 960, 1280, 1600, 2240, 3200) if w / 48 >= r), r))
+    _ocr = lambda im: eng(im, use_det=True, use_cls=False, use_rec=True, box_thresh=.5)
+    _any_text = lambda im: getattr(eng(im, use_det=True, use_cls=False, use_rec=False, box_thresh=.45), "boxes", None) is not None
 
 def _ocr_one(task):
     """Read one frame, or a rectangle of it. Boxes come back as fractions of the whole frame."""
@@ -867,8 +871,12 @@ def _ocr_one(task):
     im = cv2.imread(path); H, W = im.shape[:2]; x0, y0, x1, y1 = rect or (0, 0, 1, 1)
     X0, Y0, X1, Y1 = int(x0 * W), int(y0 * H), max(int(x1 * W), int(x0 * W) + 8), max(int(y1 * H), int(y0 * H) + 8); im = im[Y0:Y1, X0:X1]
     h, w = im.shape[:2]; k = 2 if max(h, w) < 700 else 1
-    if k > 1: im = cv2.resize(im, None, fx=k, fy=k, interpolation=cv2.INTER_CUBIC)
-    try: r = _ocr(im)
+    try:
+        if rect:                                        # most close-ups hold no text; a quick look at reduced size settles that
+            q = max(.35 * k, .5)
+            if not _any_text(cv2.resize(im, None, fx=q, fy=q, interpolation=cv2.INTER_AREA)): return key, [], None
+        if k > 1: im = cv2.resize(im, None, fx=k, fy=k, interpolation=cv2.INTER_CUBIC)
+        r = _ocr(im)
     except Exception as e: return key, None, str(e)[:200]
     out = []
     for t, sc, b in zip(r.txts or [], r.scores or [], np.asarray(r.boxes) if r.txts else []):
@@ -901,7 +909,7 @@ def fold(lines, mv, fps):
     fixed = lambda t: "box0" in t and t["score"] > .9 and span(t) >= .5 and sum(abs(p - q) for p, q in zip(t["box0"], t["box"])) < .012; keep = []
     for t in sorted(lines, key=good, reverse=True):
         a = flat(t["text"]); best = None
-        if not fixed(t) and float(np.median(mv[max(0, t["first"] - 2):t["last"] + 3])) > .4 and a:
+        if not fixed(t) and float(np.median(mv[max(0, t["first"] - 2):max(t["first"], t["last"]) + 3])) > .4 and a:
             for u in keep:
                 b = flat(u["text"]); same = sum(m.size for m in difflib.SequenceMatcher(None, a, b, autojunk=False).get_matching_blocks())
                 if max(t["first"] - u["last"], u["first"] - t["last"]) > 1.5 * fps or fixed(u) or not set(re.findall(r"\d", a)) <= set(re.findall(r"\d", b)): continue
@@ -918,6 +926,8 @@ def bands(a, b):
         else: out.append([r, r])
     out = [(max(0, (p - 6) / n), min(1, (q + 7) / n)) for p, q in out]
     return None if sum(q - p for p, q in out) > .6 else out
+
+TEXT_LOOKS = 1.5                          # close-ups checked for text, as a multiple of the whole frames shown
 
 def stage_text(job, a):
     if not job.video: return
@@ -937,9 +947,9 @@ def stage_text(job, a):
             for key, r, err in pool.imap_unordered(_ocr_one, tasks, chunksize=1):
                 if err: fails.append(dict(frame=key[0], error=err))
                 got[key] = r or []
-        read(tasks); t1 = time.time(); more = []
+        read(tasks); t1 = time.time(); more = []; top = sorted((m["strength"] for m in M if m["kept"]), reverse=True)[:round(TEXT_LOOKS * len(fi["whole"]))]
         for m in M:
-            if not m["kept"]: continue
+            if not m["kept"] or m["strength"] < top[-1]: continue
             b = m["box"]; lit = [n for n in W if m["last"] <= n < (m["gone_frame"] or T)][:2]
             if any(L["score"] > .93 and covers(m["box"], L["box"]) > .5 for n in lit for k, v in got.items() if k[0] == n for L in v): continue
             px, py = max(.06, (b[2] - b[0]) * .25), max(.03, (b[3] - b[1]) * .3); r = (max(0, b[0] - px), max(0, b[1] - py), min(1, b[2] + px), min(1, b[3] + py))
@@ -1147,7 +1157,7 @@ def build(job):
 
 # ---------- commands ----------
 STAGES = [("frames", stage_frames), ("embedded", stage_embedded), ("text", stage_text), ("sheets", stage_sheets), ("audio", stage_audio)]
-VERSION = 2                # raise when results change, so old folders are redone
+VERSION = 3                # raise when results change, so old folders are redone
 
 def fetch(url, out, res):
     out.mkdir(parents=True, exist_ok=True)

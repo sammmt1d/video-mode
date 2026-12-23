@@ -16,9 +16,12 @@ system() {
 }
 python_() {
   [ -x "$H/venv/bin/python" ] || python3 -m venv "$H/venv" 2>/dev/null || { rm -rf "$H/venv"; command -v uv >/dev/null && uv venv --seed -q "$H/venv"; } || { say "ERROR: could not create a Python environment"; touch "$H/.failed"; return; }
-  "$H/venv/bin/python" -m pip install -q --disable-pip-version-check numpy pillow opencv-python-headless onnxruntime rapidocr sherpa-onnx yt-dlp || { say "ERROR: Python packages failed to install"; touch "$H/.failed"; return; }
+  local pip="$H/venv/bin/python -m pip install -q --disable-pip-version-check"
+  # the versions this was tested with; if they do not exist for this computer's Python, the newest that do
+  $pip numpy==2.5.5 pillow==13.0.0 opencv-python-headless==5.1.0.95 onnxruntime==1.32.0 rapidocr==3.10.1 sherpa-onnx==2.0.4 yt-dlp 2>/dev/null ||
+  $pip numpy pillow opencv-python-headless onnxruntime rapidocr sherpa-onnx yt-dlp || { say "ERROR: Python packages failed to install"; touch "$H/.failed"; return; }
   # optional: reads text about twice as fast on Intel/AMD; everything works without it
-  "$H/venv/bin/python" -m pip install -q --disable-pip-version-check openvino 2>/dev/null || true
+  $pip openvino==2026.5.1 2>/dev/null || $pip openvino 2>/dev/null || true
 }
 sum() { (sha256sum "$1" 2>/dev/null || shasum -a 256 "$1") | cut -d' ' -f1; }
 get() { # sha256, place under models/, then one or more sources
