@@ -10,7 +10,22 @@ Machine: 4-core Linux cloud container, no graphics card.
 speech, real sounds and real film, with things planted at known frames: one-frame flashes, small print, blips, fast and
 slow movers, subtle changes, pop-ups, captions, cuts, camera moves. The answer key comes from the script, not from the tool.
 
-FINAL_TABLE
+### Unseen, first try
+
+| Measure | Seed 6 | Seed 7, after what seed 6 taught |
+|---|---|---|
+| Planted things shown to Claude | 339 of 341 | 333 of 336 |
+| On-screen lines read | 270 of 270 | 264 of 265 |
+| Invented on-screen lines | 0 | 0 |
+| Cuts | 89 of 91, 4 extra | 87 of 87, 5 extra |
+| Speech, words missed / wrong or extra | 1.4% / 2.5% of 790 | 1.7% / 2.1% of 757 |
+| Known sounds named | 13 of 15 | 26 of 26 |
+| Wrong sound labels | 51 | 53, mostly "Clicking" |
+
+Time on seed 7 with nothing else running (5, 15, 30, 60, 90, 120, 180 s clips): 8, 40, 44, 66, 73, 82, 163 seconds.
+
+These figures say how well things are *found*. They say nothing about how well a video is *understood*; for that see "Real videos" below.
+
 
 ### Earlier unseen set (seed 5) and what it led to
 
@@ -49,10 +64,11 @@ MotionBench questions (fine movement, counting, order, camera), drawn at random 
 
 | Set | Correct | What went wrong |
 |---|---|---|
-| First 12 | 9 | camera direction assumed instead of measured (camera lines were then added); one count that can be read two ways; one official answer that looks wrong |
-| Second 12 | 9 | a whip pan the tool could not measure and did not mention (now reported); an order and a count misread by Claude although the strip showed them (rules added) |
+| First 12, all kinds | 9 | camera direction assumed instead of measured (camera lines were then added); one count that can be read two ways; one official answer that looks wrong |
+| Second 12, all kinds | 9 | a whip pan the tool could not measure and did not mention (now reported); an order and a count misread by Claude although the strip showed them (rules added) |
+| Third 9, only the kinds missed before: order, counting, camera | 7 | counting 3 of 3, camera 3 of 3, order 1 of 3. In one the official order runs against the clip (it starts lying down and ends standing); in the other two options differ only in "bat" or "stick" and in the order of two poses held at once. Both are counted as misses |
 
-18 of 24 is a small sample. It shows that finding the moment is now rarely the problem; reading fine movement correctly still sometimes is.
+25 of 33 in all, a small sample. It shows that finding the moment is now rarely the problem; reading fine movement correctly still sometimes is.
 
 ## Known limits
 
