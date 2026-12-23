@@ -7,17 +7,18 @@ description: Watches and listens to a short English video (1 second to 3 minutes
 
 **On/off.** "Video mode on" (or /video-mode) means: use this on every video given in this chat without being asked again, until "video mode off". If no video has been given yet, say it is on and ask for the file or link, in one line. There are no levels or settings to offer; the tool spends extra effort by itself where a video is difficult.
 
-You cannot play video. This tool turns one into pictures, text and times you can take in. The commands below are `bash <this skill's folder>/scripts/vx ...`. The first use on a new machine installs itself (about a minute).
+You cannot play video. This tool turns one into pictures, text and times you can take in. The commands below are `bash <this skill's folder>/scripts/vx ...`. The first use on a new machine installs itself (free tools, about 1.4 GB, usually under a minute).
 
 ## Do this
 
-1. **Run it:** `vx run <file or link> -o <name>.vx`. Expect roughly half to one and a half times the video's length. Longer than 3 minutes also works but is not what this is tuned for; say so.
+1. **Run it:** `vx run <file or link> -o <name>.vx`. Expect roughly the video's own length (clips under 30 seconds up to twice that). Longer than 3 minutes also works but is not what this is tuned for; say so.
 2. **Look and read, in one go.** Read every picture in `sheets/` and `timeline.md` in the same turn.
    - `frames_*.jpg`: whole frames in order, closer together where more happens. The label is the time, shot number, `CUT`, and `+2.4s` if the picture then holds still.
    - `closeups_*.jpg`: enlarged spots where something changed abruptly: a flash, a pop-up, a small or fast object, a switch. `for 2f` means it lasted 2 frames. `before`/`after` and `1/3 2/3 3/3` show one change in steps.
-   - `timeline.md`: speech with speakers, on-screen text with exact times, sounds, cuts, and a **Look closer** list.
+   - `timeline.md`: speech with speakers, on-screen text with exact times, sounds, cuts, measured camera movement (`CAMERA` lines), and a **Look closer** list.
 3. **Settle what matters for the question.** Work through the Look closer items that touch it, and any point where picture, speech and text disagree. Always check against the video itself:
    - `vx strip <dir> 0:12.2 0:13` every frame in a range. Use it for hand and body movements, the order of quick actions, counting repetitions, and anything you would otherwise be inferring from two frames
+     Add `--crop x,y,w,h` (fractions) to enlarge the same spot in every frame: hands, fingers, a face, a ball, a small part.
    - `vx frame <dir> 0:15.2 --crop 0.5,0.8,0.5,0.2` one exact full-resolution frame, or an enlarged part (x, y, width, height as fractions)
    - `vx listen <dir> 0:10 0:15` hears a stretch again on its own
    - `vx find <dir> "word"` searches everything
@@ -30,6 +31,8 @@ For follow-ups use the same folder: `timeline.md` and `vx find` first, then `str
 
 - Say only what a frame, a reading or a transcript line shows. If two frames leave a gap that matters, open the strip. If it still cannot be settled, say what is uncertain and why.
 - State direction (left/right as seen on screen), order, counts and which hand only after checking them on a strip.
+- Camera movement: take it from the `CAMERA` lines, or compare a fixed background object in two frames. Never guess it from the subject's own movement. When the camera moves left, the scenery slides right.
+- Counting: first decide exactly what counts as one (one hop, one item picked up, one turn). Then list each one with its time from a strip and count the list. If the question can be read two ways, give both counts.
 - Name both sources when they disagree ("the caption says 5, the speaker says 4").
 - `[unsure: ...]`, `[uncertain]`, `[unverified]` and `[faint background voice, unsure]` lines are not facts. Unusual names are the most likely thing to be misspelled; prefer a spelling seen on screen.
 - S1, S2 are voices, not identities. Use a name only if the video or its post gives it. Do not identify real people from face or voice.

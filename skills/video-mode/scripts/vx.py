@@ -759,6 +759,9 @@ def diarize(x, hop=2, near_=.33):
             v = np.array(E.compute(st)); parts.append((round(s / step), on[:, k], float(alone.sum() * step), s)); prints.append(v / (np.linalg.norm(v) + 1e-9))
     if not parts: return []
     P = np.stack(prints); N = len(P); D = 1 - P @ P.T; solid = [i for i in range(N) if parts[i][2] >= 1.0] or list(range(N)); C = [[i] for i in solid]
+    if len(solid) > 5:                                  # through a telephone or a cheap microphone even different voices look alike: raise the bar by how alike the least alike pairs are
+        low = float(np.percentile((1 - D[np.ix_(solid, solid)])[np.triu_indices(len(solid), 1)], 20))
+        if low < .45: near_ = min(.55, near_ + max(0, 1.3 * (low - .05)))         # (above that it is simply one person)
     while len(C) > 1:                                   # join the two most alike groups until none are alike enough
         M = np.array([[D[np.ix_(a, b)].mean() if i < j else 9 for j, b in enumerate(C)] for i, a in enumerate(C)]); i, j = np.unravel_index(M.argmin(), M.shape)
         if M[i, j] > 1 - near_: break
