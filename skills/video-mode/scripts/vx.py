@@ -914,7 +914,9 @@ def fold(lines, mv, fps):
                 b = flat(u["text"]); same = sum(m.size for m in difflib.SequenceMatcher(None, a, b, autojunk=False).get_matching_blocks())
                 if max(t["first"] - u["last"], u["first"] - t["last"]) > 1.5 * fps or fixed(u) or not set(re.findall(r"\d", a)) <= set(re.findall(r"\d", b)): continue
                 if a in b or len(a) > 3 and same >= .7 * len(a) or len(a) == 3 and same == 3: best = u; break
-        if best: t["part_of"] = best["text"]; best["first"], best["last"] = min(best["first"], t["first"]), max(best["last"], t["last"])
+        if best:
+            t["part_of"] = best["text"]
+            if len(a) >= max(4, .5 * len(flat(best["text"]))): best["first"], best["last"] = min(best["first"], t["first"]), max(best["last"], t["last"])        # a stray letter says nothing about when the sign was visible
         else: keep.append(t)
 
 def bands(a, b):
@@ -927,7 +929,7 @@ def bands(a, b):
     out = [(max(0, (p - 6) / n), min(1, (q + 7) / n)) for p, q in out]
     return None if sum(q - p for p, q in out) > .6 else out
 
-TEXT_LOOKS = 1.5                          # close-ups checked for text, as a multiple of the whole frames shown
+TEXT_LOOKS = .5                           # close-ups checked for text, as a multiple of the whole frames shown; things too brief for the whole frames are always checked
 
 def stage_text(job, a):
     if not job.video: return
@@ -947,21 +949,31 @@ def stage_text(job, a):
             for key, r, err in pool.imap_unordered(_ocr_one, tasks, chunksize=1):
                 if err: fails.append(dict(frame=key[0], error=err))
                 got[key] = r or []
-        read(tasks); t1 = time.time(); more = []; top = sorted((m["strength"] for m in M if m["kept"]), reverse=True)[:round(TEXT_LOOKS * len(fi["whole"]))]
+        read(tasks); t1 = time.time(); more = []; brief = {m["id"] for m in M if m["kept"] and m["gone_frame"] and not any(m["last"] <= w < m["gone_frame"] for w in W)}
+        strong = {m["id"] for m in sorted((m for m in M if m["kept"] and m["id"] not in brief), key=lambda m: -m["strength"])[:round(TEXT_LOOKS * len(fi["whole"]))]}
         for m in M:
-            if not m["kept"] or m["strength"] < top[-1]: continue
+            if m["id"] not in brief and m["id"] not in strong: continue
             b = m["box"]; lit = [n for n in W if m["last"] <= n < (m["gone_frame"] or T)][:2]
             if any(L["score"] > .93 and covers(m["box"], L["box"]) > .5 for n in lit for k, v in got.items() if k[0] == n for L in v): continue
             px, py = max(.06, (b[2] - b[0]) * .25), max(.03, (b[3] - b[1]) * .3); r = (max(0, b[0] - px), max(0, b[1] - py), min(1, b[2] + px), min(1, b[3] + py))
             more += [((n, f"m{m['id']}"), path(n), r) for n in m["show"] if n >= m["first"]]
-        read(more)
-    log(f"  whole frames read: {len(tasks)} in {t1 - t0:.1f}s, close-ups: {len(more)} in {time.time() - t1:.1f}s"); tasks += more
-    # what is on screen at each whole frame, carrying over bands that did not change
-    state, prev = [], []
-    for n, B in zip(W, plan):
-        if B is None: cur = got[(n, None)]
-        else: cur = [L for L in prev if not any(p <= (L["box"][1] + L["box"][3]) / 2 <= q for p, q in B)] + [L for k in range(len(B)) for L in got[(n, k)]]
-        state.append(cur); prev = cur
+        read(more); t2 = time.time()
+        # what is on screen at each whole frame, carrying over bands that did not change
+        state, prev = [], []
+        for n, B in zip(W, plan):
+            if B is None: cur = got[(n, None)]
+            else:
+                new = [L for k in range(len(B)) for L in got[(n, k)]]; cur = []
+                for L in prev:
+                    y0, y1 = L["box"][1], L["box"][3]; hit = [(p, q) for p, q in B if p < y1 and q > y0]
+                    if not hit: cur.append(L)
+                    elif not all(p <= y0 - .004 or p == 0 for p, q in hit) or not all(q >= y1 + .004 or q == 1 for p, q in hit):        # the band's edge runs through this line: read it whole
+                        if any(covers(o["box"], L["box"]) > .5 for o in new): continue
+                        r = (0, max(0, min(y0 - .03, *[p for p, _ in hit])), 1, min(1, max(y1 + .03, *[q for _, q in hit]))); key, R, err = pool.apply(_ocr_one, (((n, f"line{len(got)}"), path(n), r),)); got[key] = R or []
+                        new += [o for o in R or [] if not any(covers(v["box"], o["box"]) > .5 for v in new + cur)]
+                cur += new
+            state.append(cur); prev = cur
+    log(f"  whole frames read: {len(tasks)} in {t1 - t0:.1f}s, close-ups: {len(more)} in {t2 - t1:.1f}s"); tasks += more
     inside = lambda lo, hi, box: [m for m in M if lo < m["first"] <= hi and covers(m["box"], box) > .4]
     tracks, live = [], []
     for i, (n, cur) in enumerate(zip(W, state)):
@@ -983,17 +995,24 @@ def stage_text(job, a):
                 ms = inside(W[t["at"]], n, t["box"])
                 if ms: t["last"] = ms[0]["first"] - 1
                 elif not fr[n]["cut"]: nxt.append(t)
+            elif i - t["at"] == 2:                                   # gone for good, with no clear moment: the strongest change that touches it, or else half way
+                lo, hi = W[t["at"]], W[t["at"] + 1]; ms = [m for m in M if lo < m["first"] <= hi and covers(m["box"], t["box"]) > .1]
+                t["last"] = max(ms, key=lambda m: m["strength"])["first"] - 1 if ms else (lo + hi) // 2
         live = nxt
+    looks = sorted([(n, (0, 0, 1, 1), cur) for n, cur in zip(W, state)] + [(k[0], r, got.get(k, [])) for k, _, r in more], key=lambda v: v[0])
     for m in M:                                                      # text caught only by the close look at a sudden change
         for f in m["show"]:
             for o in got.get((f, f"m{m['id']}"), []) if f >= m["first"] else []:
                 if covers(m["box"], o["box"]) < .3: continue
                 stop = (m["gone_frame"] or 10 ** 9) - 1; stop = min(stop, next((w - 1 for w in W if w > f), T - 1) if stop > T else stop)
+                if f < m["last"] and any(g >= m["last"] and (g, f"m{m['id']}") in got and not any(same_text(v["text"], o["text"]) for v in got[(g, f"m{m['id']}")]) for g in m["show"]): stop = min(stop, m["last"] - 1)        # it came and went within this change
+                stop = next((g - 1 for g, r, seen in looks if f < g <= stop and r[0] <= o["box"][0] and r[1] <= o["box"][1] and r[2] >= o["box"][2] and r[3] >= o["box"][3] and not any(same_text(v["text"], o["text"]) for v in seen)), stop)        # a later look at the same place no longer shows it
                 t = next((t for t in tracks if same_text(t["text"], o["text"]) and near(t["box"], o["box"]) and t["first"] <= stop + 12 and f <= t["last"] + 12), None)
                 if t:
                     t["first"], t["last"] = min(t["first"], m["first"] if m["last"] - m["first"] < 3 else f), max(t["last"], f if t["last"] >= f else stop)
                     if o["score"] > t["score"]: t.update(text=o["text"], score=o["score"])
                 else: tracks.append(dict(text=o["text"], score=o["score"], box=o["box"], first=m["first"] if m["last"] - m["first"] < 3 else f, last=stop))
+    for t in tracks: t["last"] = max(t["last"], t["first"])
     tracks.sort(key=lambda t: (t["first"], t["box"][1], t["box"][0])); lines = []
     for t in tracks:                                                 # typing: keep the finished line, from its first letters
         done = next((u for u in tracks if u is not t and len(flat(u["text"])) > len(flat(t["text"])) >= 1 and flat(u["text"]).startswith(flat(t["text"])[:-1] or "?") and abs(u["box"][0] - t["box"][0]) < .02 and abs(u["box"][1] - t["box"][1]) < .02

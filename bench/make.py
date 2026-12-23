@@ -66,7 +66,7 @@ def screen():
     lines = ["import weather", "city = 'Lisbon'", "limit = 37", "for day in range(5):", "    print(weather.get(city, day))", "# TODO rename limit to cap"]
     for i, t in enumerate(lines): ev.append(dict(kind="typed_line", a=60 + i * 90 + len(t) * 2, b=N - 1, text=t))
     ev += [dict(kind="popup", a=300, b=308, text="Unsaved changes"), dict(kind="popup", a=640, b=645, text="Build failed: exit 3"),
-           dict(kind="toggle", a=420, b=N - 1, xy=(1700, 40)), dict(kind="small_number", a=510, b=N - 1, text="Ln 42"), dict(kind="small_number", a=700, b=N - 1, text="Ln 43")]
+           dict(kind="toggle", a=420, b=N - 1, xy=(1700, 40)), dict(kind="small_number", a=510, b=699, text="Ln 42"), dict(kind="small_number", a=700, b=N - 1, text="Ln 43")]
     def gen():
         for n in range(N):
             im = Image.new("RGB", (w, h), (30, 31, 36)); d = ImageDraw.Draw(im); d.rectangle((0, 0, w, 70), fill=(45, 47, 55)); d.text((30, 20), "editor - forecast.py", font=F(24), fill=(200, 200, 200))

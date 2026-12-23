@@ -23,7 +23,7 @@ def picture(name, d):
             a, b = e["a"] / fps, (e["b"] + 1) / fps
             hit = [(i, abs(s - a)) for i, (s, z, t) in enumerate(text) if like(e["text"], t) and z > a - .1 and s < b + .1]
             r["read"] = bool(hit); used |= {i for i, _ in hit}
-            if hit: r["late"] = min(x for _, x in hit)
+            if hit: r["late"] = min(x for _, x in hit); r["off"] = min(abs(text[i][1] - b) for i, _ in hit); r["what"] = e["text"]
             r["seen"] = r["seen"] or r["read"]                # a caption that was read does not also need a picture
         rows.append(r); by.setdefault(e["kind"], []).append(r)
     film = [(a / fps - .1, b / fps + .1) for a, b in T.get("film", [])]                       # real footage has writing of its own, which is not in the answer key
@@ -31,8 +31,9 @@ def picture(name, d):
     false = [t for i, (s, z, t) in enumerate(text) if i not in used and not any(p <= s <= q or p <= z <= q for p, q in film) and not (len(sq(t)) > 1 and sq(t) in known) and sq(t) not in ("editorforecastpy", "")]
     # partly typed lines are real text, not false readings
     lines = [sq(e["text"]) for e in T["events"] if e.get("text")]; false = [t for t in false if not any(l.startswith(sq(t)[:-1]) and sq(t)[:-1] for l in lines)]
-    n = len(rows); rd = [r for r in rows if "read" in r]; late = [r["late"] for r in rd if r["read"]]
+    n = len(rows); rd = [r for r in rows if "read" in r]; late = [r["late"] for r in rd if r["read"]]; off = sorted((r["off"], r["what"]) for r in rd if r["read"])
     print(f"{name:8} events seen {sum(r['seen'] for r in rows)}/{n}   text read {sum(r['read'] for r in rd)}/{len(rd)}   false text {len(false)}   start error median {1000 * sorted(late)[len(late) // 2] if late else 0:.0f} ms, worst {1000 * max(late, default=0):.0f} ms")
+    if off: print(f"           end error median {1000 * off[len(off) // 2][0]:.0f} ms, over 0.3 s: {sum(o > .3 for o, _ in off)} of {len(off)}", [(round(o, 1), w) for o, w in off if o > .3][-6:])
     if "cuts" in T:
         got = {round(e["start"] * fps) for e in tl if e["type"] == "CUT"}; want = set(T["cuts"]); own = {c for c in got if any(a + .2 < c / fps < b - .2 for a, b in film)}
         cm = [c for c in want if not any(abs(c - g) <= 1 for g in got)]; print(f"           cuts found {len(want) - len(cm)}/{len(want)}, extra {len([g for g in got - own if not any(abs(c - g) <= 1 for c in want)])}")
