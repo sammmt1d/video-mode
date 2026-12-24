@@ -15,7 +15,8 @@ def prep():
     (W / "times.json").exists() or (W / "times.json").write_text("{}")
     def one(v):
         d = W / f"{v}.vx"
-        if (d / "sheets.json").exists() or (d / "timeline.md").exists(): return
+        if (W / f"{v}.log").exists(): return
+        shutil.rmtree(d, ignore_errors=True)                            # half made when the machine stopped
         if (old := os.environ.get("FROM")):                             # only the pictures changed since that version: keep its speech and text readings
             o = W.parent / old / f"{v}.vx"
             while not (W.parent / old / f"{v}.log").exists(): time.sleep(3)

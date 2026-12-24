@@ -1469,7 +1469,8 @@ def timed(notes):
     return out
 
 def undescribed(job, notes):
-    """Shots, and stretches of more than 12 s, that no time or shot number in the notes falls into."""
+    """Shots, and long stretches (6 s where something moves by itself, else 12 s), that no time or shot number in the notes falls into."""
+    own = {round(p, 1): z for p, _, z, _ in (jload(job.p("frames.json")) or {}).get("own", [])}
     fr, end = job.frames(), (jload(job.p("frames.json")) or {}).get("end", 0); starts = [0.0] + [f["t"] for f in fr if f["cut"]]; said = set()
     for m in re.finditer(r"\bs(\d+)(?:\s*(?:-|to|\u2013)\s*s?(\d+))?\b", notes): said |= set(range(int(m[1]), int(m[2] or m[1]) + 1))
     span = [(parse_t(m[1]), parse_t(m[2])) for m in re.finditer(r"(\d+:\d\d(?:\.\d+)?)\s*(?:-|to|\u2013)\s*(\d+:\d\d(?:\.\d+)?)", notes)]
@@ -1479,19 +1480,38 @@ def undescribed(job, notes):
         inside = sorted(x for x in t if p - .12 <= x < q - .02 or x in whole and int(p) == x and sum(int(z) == x for z in starts) == 1)          # "0:12" may stand for a cut at 0:12.7
         quick = q - p < 1 and any(u - .15 <= p and q <= v + 1 for u, v in span)                       # a burst of quick shots may share one entry
         if not inside and not quick and k not in said: out.append(f"s{k} {ts(p)[:-2]}-{ts(q)[:-2]}")
-        elif q - p > 12:
-            e = [p, *inside, q]; out += [f"{ts(u)[:-4]}-{ts(v)[:-4]}" for u, v in zip(e, e[1:]) if v - u > 12]
+        elif q - p > (most := 6 if own.get(round(p, 1), 0) >= .4 else 12):
+            e = [p, *inside, q]; out += [f"{ts(u)[:-4]}-{ts(v)[:-4]} (what happens step by step?)" for u, v in zip(e, e[1:]) if v - u > most]
     return out
 
-ACTS = r"\b(?:go(?:es|ing)?\b|com(?:e|es|ing)\b|head(?:s|ing)\b|walk|wad|run|ran\b|jog|skat|ski(?:s|es)?\b|rid(?:e|ing)|driv|fl(?:y|ies|ew)|swim|crawl|danc|step|mov|turn|spin|rotat|roll|rais|lift|lower|swing|sway|wav(?:e|ing)|reach|pull|push|throw|toss|catch|pass|cross|slid|drop|fall|jump|leap|hop|climb|shak|nod|point|open|clos(?:e|es|ing)\b|pour|cut(?:s|ting)|stir|pick|put|plac|grab|tak|giv|hand(?:s|ing)\b|bend|lean|kneel|crouch|rise|stand(?:s|ing) up|sit(?:s|ting) down|hug|kiss|clap|play|typ|writ|draw|press|tap|scroll|swip|enter|leav|exit|approach|follow|chas|fight|hit|kick|punch|bounc|flash|blink|grow|shrink|appear|vanish|disappear|zoom|pan|gestur|strok|unbox|join|fix|attach|remov|sip|drink|eat|bit|chew|laugh|sing|speak|talk|say|smil)"
+def unsaid_text(job, notes):
+    """Lettering that was read with certainty, is not a caption of the speech, and is nowhere in the notes: [(time, text)]."""
+    words = lambda t: re.findall(r"[a-z0-9$%']+", t.lower()); have = set(words(notes)); talk = [(S["start"], S["end"], set(words(S["text"]))) for A in jload(job.p("audio.json")) or [] for S in A["speech"]]; out, had = [], set()
+    for L in (jload(job.p("text.json")) or {}).get("lines", []):
+        w = [x for x in words(L["text"]) if len(x) > 2]; key = flat(L["text"])
+        if L["score"] < .93 or junk(L) or "part_of" in L or L["end"] - L["start"] < .5 or not w or key in had: continue
+        if L["box"][3] - L["box"][1] < .025: continue                                                    # small print stays on the timeline
+        if sum(any(x in t for p, q, t in talk if p < L["end"] + 1.5 and q > L["start"] - 1.5) for x in w) >= .6 * len(w): continue
+        if sum(x in have for x in w) < .5 * len(w): out.append((L["start"], L["text"])); had.add(key)
+    return out
+
+ACTS = r"\b(?:glid|sweep|orbit|camera|go(?:es|ing)?\b|com(?:e|es|ing)\b|head(?:s|ing)\b|walk|wad|run|ran\b|jog|skat|ski(?:s|es)?\b|rid(?:e|ing)|driv|fl(?:y|ies|ew)|swim|crawl|danc|step|mov|turn|spin|rotat|roll|rais|lift|lower|swing|sway|wav(?:e|ing)|reach|pull|push|throw|toss|catch|pass|cross|slid|drop|fall|jump|leap|hop|climb|shak|nod|point|open|clos(?:e|es|ing)\b|pour|cut(?:s|ting)|stir|pick|put|plac|grab|tak|giv|hand(?:s|ing)\b|bend|lean|kneel|crouch|rise|stand(?:s|ing) up|sit(?:s|ting) down|hug|kiss|clap|play|typ|writ|draw|press|tap|scroll|swip|enter|leav|exit|approach|follow|chas|fight|hit|kick|punch|bounc|flash|blink|grow|shrink|appear|vanish|disappear|zoom|pan|gestur|strok|unbox|join|fix|attach|remov|sip|drink|eat|bit|chew|laugh|sing|speak|talk|say|smil)"
+
+VAGUE = r"\b(?:handl(?:e|es|ing)\b|work(?:s|ing)? (?:on|at|with|away)|manipulat|fiddl|tinker|sort(?:s|ing) through|adjust|do(?:es|ing) something|interact|busy with|demonstrat|operat|uses? (?:a|the|his|her|their|both|one)\b|using\b)"
 
 def static_claims(job, notes):
-    """Notes that describe a shot without any movement although the pictures show some: [(start, end, box, note)], strongest first."""
+    """Shots to look at again: notes without any movement although the pictures show some, and notes with a word that hides what is being done.
+    [(start, end, box, note)]; a hidden action gets two rows of pictures."""
     L = timed(notes); out = []
     for p, q, z, box in (jload(job.p("frames.json")) or {}).get("own", []):
+        near_ = [(t, x) for t, x in L if p - .12 <= t < q - .02 or t == int(p)]
+        for k, (t, x) in enumerate(near_):
+            if re.search(VAGUE, x, re.I):
+                a, b = max(p, t), min(q, near_[k + 1][0] if k + 1 < len(near_) else q, max(p, t) + 6)
+                if b - a > .4: out += [(z + 20, a, (a + b) / 2, box, x), (z + 19.99, (a + b) / 2, b, box, x)]
         own = [x for t, x in L if p - .12 <= t < q - .02 or t == int(p)]
         if own and z >= .4 and not any(re.search(ACTS, re.sub(r"(?:snow|rain|water|leaves)\w* (?:is |are )?falling|falling (?:snow|rain|leaves)", "", x, flags=re.I), re.I) for x in own): out.append((z, p, q, box, own[0]))
-    return [x[1:] for x in sorted(out, reverse=True)[:7]]
+    return [x[1:] for x in sorted(sorted(out, key=lambda x: -x[0])[:8], key=lambda x: x[1])]
 
 def check_sheet(job, C):
     """One row of five pictures, first to last, for each shot in question, cut to where the movement is."""
@@ -1506,17 +1526,22 @@ def cmd_seen(a):
     job = Job(a.dir); sh = [s["sheet"] for s in jload(job.p("sheets.json")) or []]; names = sh if a.sheet in ("all", "more") else [a.sheet]
     if not set(names) <= set(sh): die(f"no {a.sheet}; the sheets are {', '.join(sh)}")
     if len(a.notes.split()) < 5: die("write down what the sheet shows, not just that it was viewed")
-    rv = jload(job.p("review.json")) or {}; first = not rv
+    rv = jload(job.p("review.json")) or {}
     if a.sheet == "more" and rv:                                                    # a line with the same time replaces the old one
         new = timed(a.notes); a.notes = "\n".join(x for _, x in sorted([v for v in timed("\n".join(dict.fromkeys(rv.values()))) if not any(abs(v[0] - t) < .06 for t, _ in new)] + new, key=lambda v: v[0]))
     rv.update({n: a.notes for n in names}); jsave(job.p("review.json"), rv); build(job)
     left = [s for s in sh if s not in rv]
     if left: return print(f"{len(rv)} of {len(sh)} sheets viewed; next: {job.p('sheets', left[0] + '.jpg').resolve()}")
-    miss = undescribed(job, "\n".join(dict.fromkeys(rv.values()))) if job.video else []
-    print("All sheets viewed. " + (f"NOT DESCRIBED YET ({len(miss)}): {', '.join(miss)}. Look at these again and add them: vx seen <dir> more \"<timed notes>\"" if miss else "Every shot is described."))
-    if first and job.video and (C := static_claims(job, a.notes)):
-        print(f"CHECK FOR MOVEMENT: something moves in these shots, but your notes describe none. Look at {check_sheet(job, C).resolve()} (one row per shot, first to last), and where it does move, replace the line with vx seen <dir> more, using the same time:")
+    every = "\n".join(dict.fromkeys(rv.values())); miss = undescribed(job, every) if job.video else []; add = 'vx seen <dir> more "<timed notes>"'
+    if len(miss) > 3: return print(f"NOT DESCRIBED YET ({len(miss)}): {', '.join(miss)}. Go on with: {add}")
+    once = job.p("zoom", "checked"); first = not once.exists() and bool(job.video); mute = unsaid_text(job, every) if first else []; C = static_claims(job, every) if first else []
+    if miss: print(f"NOT DESCRIBED YET ({len(miss)}): {', '.join(miss)}.")
+    if mute: print("LETTERING NOT IN YOUR NOTES: " + "; ".join(f'{ts(t)[:-2]} "{x[:60]}"' for t, x in mute[:24]) + (f"; and {len(mute) - 24} more on the timeline" if len(mute) > 24 else ""))
+    if C:
+        print(f"CHECK FOR MOVEMENT: in these shots something moves that your notes do not mention or do not name. Look at {check_sheet(job, C).resolve()} (rows in this order, first picture to last) and say exactly what is done:")
         for p, q, _, x in C: print(f"  {ts(p)[:-2]}-{ts(q)[:-2]}  you wrote: {x[:110]}")
+    if first: once.parent.mkdir(exist_ok=True); once.write_text("")
+    print(f"Add or correct all of this in one go (a line with the same time replaces the old one): {add}" if miss or mute or C else "All sheets viewed, every shot described.")
 
 def cmd_status(a): print(build(Job(a.dir)))
 
