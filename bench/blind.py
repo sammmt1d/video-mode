@@ -1,6 +1,7 @@
 """First-attempt test of the whole thing: a fresh Claude session per video, which gets the skill, the video and the questions, nothing else.
 blind.py prep <set> <tag>            freeze the skill as it is now under this tag and analyse every video of the set
 blind.py ask <set> <tag> [vNN ...]   ask (videos that already have an answer are skipped: the first attempt counts)
+FROM=<older tag> blind.py prep ...   reuse that version's speech and text readings
 blind.py score <set> <tag> [-v]      compare with the official answers"""
 import json, os, re, shutil, subprocess, sys, time
 from collections import defaultdict
@@ -15,6 +16,10 @@ def prep():
     def one(v):
         d = W / f"{v}.vx"
         if (d / "sheets.json").exists() or (d / "timeline.md").exists(): return
+        if (old := os.environ.get("FROM")):                             # only the pictures changed since that version: keep its speech and text readings
+            o = W.parent / old / f"{v}.vx"
+            while not (W.parent / old / f"{v}.log").exists(): time.sleep(3)
+            shutil.copytree(o, d, ignore=shutil.ignore_patterns("zoom", "sheets", "review.json")); ver = int(re.search(r"^VERSION = (\d+)", (S / "scripts/vx.py").read_text(), re.M)[1]); (d / "state.json").write_text(json.dumps(dict(embedded=ver, text=ver, audio=ver)))
         t = time.time(); r = subprocess.run(["bash", str(S / "scripts/vx"), "run", str(V / f"{v}.mp4"), "-o", str(d)], capture_output=True, text=True); dt = time.time() - t
         (W / f"{v}.log").write_text(r.stdout + r.stderr); print(v, f"{dt:.0f}s", "FAILED " + (r.stdout + r.stderr)[-300:] if r.returncode else "", flush=True)
         T = json.loads((W / "times.json").read_text()); T[v] = round(dt, 1); (W / "times.json").write_text(json.dumps(T))

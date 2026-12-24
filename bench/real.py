@@ -1,5 +1,5 @@
 """Real videos with questions whose official answers were written by other people.
-real.py <set name> <seed> <scale>     draws videos from six public question sets (scale 1 = 26 videos), fetches only those, and writes
+real.py <set name> <seed> <scale> ['{"source:kind words": number, ...}']     draws videos from six public question sets (scale 1 = 26 videos), fetches only those, and writes
 data/real/<set>/vNN.<ext>, data/real/<set>/questions.json and, apart from them, data/real/answers/<set>.json
 Videos used by an earlier set are never drawn again (data/real/used.json). Needs pyarrow."""
 import ast, bisect, io, json, os, random, re, subprocess, sys, tarfile, time, urllib.request, zipfile
@@ -94,9 +94,11 @@ def main():
     with ThreadPoolExecutor(5) as ex: I = dict(zip(U, ex.map(lambda k: index(k, U[k]), U)))
     names = {s: {Path(n).stem: n for n in ix if n.lower().endswith((".mp4", ".mkv", ".webm", ".mov", ".avi"))} for s, ix in I.items()}
     want = dict(dailyomni=7, videomme=6, perception=4, tempcompass=3, worldsense=3, motionbench=3); ask, key, src = {}, {}, {}; n = 0
+    if len(sys.argv) > 4: want = json.loads(sys.argv[4])
     for s, w in want.items():
+        s, _, kind = s.partition(":"); fits = lambda q: kind.lower() in q[2].lower()
         cand = [k for k in sorted(by) if k[0] == s and "|".join(k) not in used and (s == "motionbench" or k[1] in names[s] or f"{k[1]}_{dict(dailyomni='x').get(s)}" in names[s] or any(st.startswith(k[1]) for st in names[s]) )] if s != "dailyomni" else [k for k in sorted(by) if k[0] == s and "|".join(k) not in used]
-        r.shuffle(cand); left = round(w * scale)
+        cand = [k for k in cand if any(map(fits, by[k])) and "|".join(k) not in used]; r.shuffle(cand); left = round(w * scale)
         for k in cand:
             if not left: break
             v = f"v{n:02d}"; f = o / f"{v}.mp4"
@@ -110,7 +112,7 @@ def main():
                 d = float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(f)], capture_output=True, text=True).stdout or 0)
             except Exception as e: print("skipped", s, type(e).__name__, str(e)[:80]); continue
             if not 1 <= d <= 183: f.unlink(missing_ok=True); continue
-            Q = by[k]; Q = r.sample(Q, min(3, len(Q))); ask[v] = [dict(kind=q[2], question=q[3], choices=q[4]) for q in Q]; key[v] = [q[5] for q in Q]; src[v] = dict(source=s, id=k[1], seconds=round(d, 1)); used.append("|".join(k)); n += 1; left -= 1
+            Q = [*filter(fits, by[k])]; Q = r.sample(Q, min(3, len(Q))); ask[v] = [dict(kind=q[2], question=q[3], choices=q[4]) for q in Q]; key[v] = [q[5] for q in Q]; src[v] = dict(source=s, id=k[1], seconds=round(d, 1)); used.append("|".join(k)); n += 1; left -= 1
     (o / "questions.json").write_text(json.dumps(ask, indent=1)); (o / "source.json").write_text(json.dumps(src, indent=1)); (R / "answers" / f"{name}.json").write_text(json.dumps(key)); (R / "used.json").write_text(json.dumps(used))
     print(n, "videos,", sum(map(len, ask.values())), "questions; seconds:", sorted(x["seconds"] for x in src.values()))
 if __name__ == "__main__": main()

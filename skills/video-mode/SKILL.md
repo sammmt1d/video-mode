@@ -13,12 +13,14 @@ You cannot play video. This tool turns one into pictures, text and times you can
 
 1. **Run it:** `vx run <file or link> -o <name>.vx`. Expect roughly the video's own length (clips under 30 seconds up to twice that). Longer than 3 minutes also works but is not what this is tuned for; say so.
 2. **Look and read, in one go.** Read every picture in `sheets/` and `timeline.md` in the same turn.
-   - `frames_*.jpg`: whole frames in order, closer together where more happens. The label is the time, shot number, `CUT`, and `+2.4s` if the picture then holds still.
+   - `frames_*.jpg`: whole frames in order, closer together where more happens. The label is the time, shot number, `CUT`, and `+2.4s` if the picture then holds still. Blue words are what is being said from that picture to the next.
    - `closeups_*.jpg`: enlarged spots where something changed abruptly: a flash, a pop-up, a small or fast object, a switch. `for 2f` means it lasted 2 frames. `before`/`after` and `1/3 2/3 3/3` show one change in steps.
+   - `trace.jpg`: the whole video with time running to the right and no frame left out. Two thin lines through the busiest spot, taken from every frame and set side by side: first an upright line (height against time), then a level line (top of the strip = left edge of the picture); below them loudness, then who speaks. A repeated movement is a repeated wave, so count there; a wave that meets a loudness peak is what made the sound; a slope is speed and direction; patterns side by side happen at the same time. A red mark means the lines moved to a new spot (a cut, or a long shot).
    - `timeline.md`: speech with speakers, on-screen text with exact times, sounds, cuts, measured camera movement (`CAMERA` lines), and a **Look closer** list.
 3. **Settle what matters for the question.** Work through the Look closer items that touch it, and any point where picture, speech and text disagree. Always check against the video itself:
    - `vx strip <dir> 0:12.2 0:13` every frame in a range. Use it for hand and body movements, the order of quick actions, counting repetitions, and anything you would otherwise be inferring from two frames
      Add `--crop x,y,w,h` (fractions) to enlarge the same spot in every frame: hands, fingers, a face, a ball, a small part.
+   - `vx trace <dir> 0:02 0:08 [--crop x,y,w,h] [--at x,y]` the same kind of trace of one stretch, larger, of one part of the picture, or through a point you choose (fractions). Best for counting repetitions, comparing the timing of two things, and matching movement with sound
    - `vx frame <dir> 0:15.2 --crop 0.5,0.8,0.5,0.2` one exact full-resolution frame, or an enlarged part (x, y, width, height as fractions)
    - `vx listen <dir> 0:10 0:15` hears a stretch again on its own
    - `vx find <dir> "word"` searches everything
@@ -33,7 +35,8 @@ For follow-ups use the same folder: `timeline.md` and `vx find` first, then `str
 - State direction (left/right as seen on screen), order, counts and which hand only after checking them on a strip.
 - Camera movement: take it from the `CAMERA` lines, or compare a fixed background object in two frames. Never guess it from the subject's own movement. When the camera moves left, the scenery slides right. A `CAMERA` line saying "too fast or blurred to measure" marks a swing or turn: open a strip there. When near things slide much faster than far ones, the camera is travelling sideways or round the subject; the lines then describe the background only.
 - Order of actions: write your own list from the first frame to the last before you look at any suggested answers. The first and last entries must match the first and last frames; a pose held at the start is not yet an action.
-- Counting: first decide exactly what counts as one (one hop, one item put in, one turn); a one-off step before or after is not a repeat. Then list each one with its time from a strip and count the list. If the question can be read two ways, give both counts.
+- Playback speed: stills close together make ordinary movement look hurried. Take it as normal unless something physical says otherwise: a fall (half a metre takes 0.3 s), walking (about 2 steps a second), a blink (0.1 to 0.4 s), how water, hair or cloth settles, the pitch of voices. A gesture that takes half a second is normal.
+- Counting: first decide exactly what counts as one (one hop, one item put in, one turn); a one-off step before or after is not a repeat. Then list each one with its time, from the waves of a trace through the moving part or from a strip, and count the list. Where the two disagree, or the camera moves, trust the strip. If the question can be read two ways, give both counts.
 - Name both sources when they disagree ("the caption says 5, the speaker says 4").
 - `[unsure: ...]`, `[uncertain]`, `[unverified]` and `[faint background voice, unsure]` lines are not facts. Unusual names are the most likely thing to be misspelled; prefer a spelling seen on screen.
 - `[caption; heard unclearly as "..."]` means the sound was unclear and the wording comes from the caption on screen.

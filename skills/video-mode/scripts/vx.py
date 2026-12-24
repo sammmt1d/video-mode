@@ -38,6 +38,8 @@ def parse_t(s):
 
 def run(cmd, **k): return subprocess.run([str(c) for c in cmd], capture_output=True, text=True, errors="replace", **k)
 
+def run_bytes(cmd): return subprocess.run([str(c) for c in cmd], capture_output=True).stdout
+
 def jload(p, default=None):
     p = Path(p)
     return json.loads(p.read_text()) if p.exists() else default
@@ -137,7 +139,7 @@ def scan(job):
     every = max(1, round(rate(v.get("fps")) / 10)); cs = (320, max(16, round(320 * H / W))) if W >= H else (max(16, round(320 * W / H)), 320); fine = max(1, round(rate(v.get("fps")) / 30)); views, cam, crew = [], [], ThreadPoolExecutor(1)
     shift = lambda im, x, y: cv2.warpAffine(im, np.float32([[1, 0, x], [0, 1, y]]), (W, H), borderMode=cv2.BORDER_REPLICATE)
     small = (160, max(16, round(160 * H / W))) if W >= H else (max(16, round(160 * W / H)), 160)
-    win = cv2.createHanningWindow(small, cv2.CV_32F); k = W / small[0]
+    win = cv2.createHanningWindow(small, cv2.CV_32F); k = W / small[0]; slit = Slits(W, H); lines = []
     with open(job.p("decode_errors.log"), "w") as errf:
         pr = subprocess.Popen([str(c) for c in cmd], stdout=subprocess.PIPE, stderr=errf)
         while len(buf := pr.stdout.read(size)) == size:
@@ -159,6 +161,7 @@ def scan(job):
             prev2 = prev; prev = (im, g)
             t = len(maps) - 1
             if t % fine == 0:
+                lines.append((t, *slit.cut(im)))
                 views.append((t, cv2.resize(cv2.cvtColor(im, cv2.COLOR_RGB2GRAY), cs, interpolation=cv2.INTER_AREA)))
                 if len(views) > 1 and t - views[0][0] >= every: cam.append(crew.submit(camera_steps, views)); views = views[-1:]
         if len(views) > 1: cam.append(crew.submit(camera_steps, views))
@@ -170,7 +173,36 @@ def scan(job):
         elif not line.startswith("#"): c = [x.strip() for x in line.split(",")]; meta.append((int(c[2]) * tb, int(c[3]) * tb, c[5]))
     hashf.unlink()
     if len(meta) != len(maps): die(f"internal mismatch: {len(meta)} hashed frames but {len(maps)} compared")
-    return meta, np.stack(maps), np.stack(blinks), np.array(whole), np.array(moves), [q for f in cam for q in f.result()]
+    return meta, np.stack(maps), np.stack(blinks), np.array(whole), np.array(moves), [q for f in cam for q in f.result()], (slit, lines)
+
+class Slits:
+    """Thin upright and level lines through the picture. The same line from every frame, side by side, is a motion trace."""
+    N, LANE = 24, 150
+    def __init__(self, W, H, lane=None):
+        self.lane = lane or self.LANE; big = max(W, H); self.nx, self.ny = max(3, round(self.N * W / big)), max(3, round(self.N * H / big)); half = max(1, big // 120)
+        spread = lambda n, size: np.clip(np.concatenate([np.arange(-half, half + 1) + round((i + .5) * size / n) for i in range(n)]), 0, size - 1)
+        self.xi, self.yi = spread(self.nx, W), spread(self.ny, H)
+    def cut(self, im):
+        return cv2.resize(im[:, self.xi], (self.nx, self.lane), interpolation=cv2.INTER_AREA), cv2.resize(im[self.yi], (self.lane, self.ny), interpolation=cv2.INTER_AREA)
+    def best(self, m):
+        """Where the most movement is, from a map of it: (upright line, level line)."""
+        m = np.clip(m - np.median(m), 0, None); c, r = m.sum(0), m.sum(1); wide = lambda v, n: cv2.resize(cv2.blur(v[None].astype(np.float32), (3, 1)), (n, 1), interpolation=cv2.INTER_AREA)[0]
+        return int(wide(c, self.nx).argmax()), int(wide(r, self.ny).argmax())
+
+def trace_lines(slit, lines, maps, cuts, times):
+    """For each shot, or 12 s of a long one, the two lines that cross the most movement of their own (the camera's is taken out of `maps`)."""
+    edges = sorted({0, len(maps), *(int(n) for n in np.flatnonzero(cuts))}); parts = []
+    for a, b in zip(edges, edges[1:]):
+        k = max(1, math.ceil((times[b - 1] - times[a]) / 12)); e = [a + round(i * (b - a) / k) for i in range(k + 1)]; got = []
+        for p, q in zip(e, e[1:]):
+            if q <= p: continue
+            x, y = slit.best(np.clip(maps[p:q].astype(np.float32) - 10, 0, 60).mean(0))
+            if got and abs(got[-1][2] - x) < 2 and abs(got[-1][3] - y) < 2: got[-1] = (got[-1][0], q, *got[-1][2:])
+            else: got.append((p, q, x, y))
+        parts += got
+    t = np.array([n for n, *_ in lines]); where = np.searchsorted([q for _, q, _, _ in parts], t, side="right")
+    up = np.stack([c[:, parts[w][2]] for (_, c, _), w in zip(lines, where)]); level = np.stack([r[parts[w][3]] for (_, _, r), w in zip(lines, where)])
+    return dict(t=times[t], up=up, level=level, parts=np.array([(times[p], (x + .5) / slit.nx, (y + .5) / slit.ny) for p, q, x, y in parts]))
 
 def camera_steps(views):
     """One reading over the whole step; when that is unclear (fast, shaky, or much else is moving), frame by frame."""
@@ -340,9 +372,9 @@ def pick_closeups(ev, room, whole):
 
 def stage_frames(job, a):
     if not job.video: return
-    t0 = time.time(); meta, maps, blinks, whole, moves, cam = scan(job); T = len(meta); times = np.array([m[0] for m in meta])
+    t0 = time.time(); meta, maps, blinks, whole, moves, cam, (slit, lines) = scan(job); T = len(meta); times = np.array([m[0] for m in meta])
     end = meta[-1][0] + (meta[-1][1] or (times[-1] - times[0]) / max(1, T - 1)); fps = (T - 1) / max(1e-6, times[-1] - times[0]) if T > 1 else 30
-    cuts = find_cuts(whole, fps); ev = find_events(maps, blinks, cuts, whole, fps); gh, gw = maps.shape[1:]
+    cuts = find_cuts(whole, fps); np.savez(job.p("trace.npz"), **trace_lines(slit, lines, maps, cuts, times)); ev = find_events(maps, blinks, cuts, whole, fps); gh, gw = maps.shape[1:]
     want = look_budget(end); picks, read = choose_frames(whole, times, cuts, want); rank_events(ev, cuts, fps, T, (gw, gh))
     for e in ev: e["time"] = round(float(times[e["a"]]), 4); e["gone"] = round(float(times[e["off"]]), 4) if e.get("off", T) < T else None
     real = sorted(ev, key=lambda e: -e["rank"])[:4 * want]; keep = sorted(set(picks) | set(read) | {n for e in real for n in (*e["show"], e["a"])})
@@ -395,16 +427,50 @@ def grid(p, aspect, W=1960, H=1500, bar=22):
     return int(best[0]), best[1], best[2]
 
 def draw_sheet(items, cols, w, h, path, bar=22):
-    """items: (image path or PIL image, label, highlight). Pictures keep their shape inside the tile."""
+    """items: (image path or PIL image, label, highlight, words spoken meanwhile). Pictures keep their shape inside the tile."""
     rows = math.ceil(len(items) / cols); cols = min(cols, len(items))
     im = Image.new("RGB", (cols * (w + 6) + 6, rows * (h + bar + 6) + 6), (24, 24, 24))
     d, f = ImageDraw.Draw(im), font(max(12, min(16, w // 18)))
-    for i, (src, label, hot) in enumerate(items):
+    for i, (src, label, hot, *said) in enumerate(items):
         x, y = 6 + i % cols * (w + 6), 6 + i // cols * (h + bar + 6)
         t = (Image.open(src) if not isinstance(src, Image.Image) else src).convert("RGB"); k = min(w / t.width, h / t.height)
         t = t.resize((max(1, round(t.width * k)), max(1, round(t.height * k))), Image.LANCZOS)
         im.paste(t, (x + (w - t.width) // 2, y + bar + (h - t.height) // 2)); d.text((x + 3, y + 3), label, fill=(255, 205, 80) if hot else (235, 235, 235), font=f)
+        if said and said[0]:                                                # in what is left of the label line
+            at = x + 13 + d.textlength(label, font=f); room = x + w - at; q = said[0]
+            while q and d.textlength(q + (" .." if q != said[0] else ""), font=f) > room: q = q.rpartition(" ")[0]
+            if q: d.text((at, y + 3), q + (" .." if q != said[0] else ""), fill=(130, 200, 255), font=f)
     im.save(path, quality=90)
+
+VOICES = [(120, 190, 255), (255, 170, 90), (140, 230, 140), (240, 140, 220), (240, 230, 110), (190, 170, 255)]
+
+def draw_trace(job, T, start, end, path, rows=4, dense=100, lane=None):
+    """One picture of the whole stretch with time running to the right and nothing left out: the same two thin lines of every frame side by side
+    (upright: height stays height; level: the picture's left edge at the top), then loudness, then who speaks."""
+    t, up, level, parts = T["t"], T["up"], T["level"], T["parts"]; dur = max(.05, end - start); W = 1900; lane = lane or up.shape[1]; step = float(np.median(np.diff(t))) if len(t) > 1 else dur
+    rows = min(rows, max(1, math.ceil(dur * dense / W))); pps = min(rows * W / dur, 8 / step); span = W / pps; snd = bool(job.info["audio"]); h = 18 + 2 * (lane + 3) + (56 if snd else 6); f = font(13)
+    im = Image.new("RGB", (min(W, math.ceil(dur * pps)) + 8, rows * h + 4), (24, 24, 24)); d = ImageDraw.Draw(im); a = job.info["audio"]; loud = None
+    if a:
+        x = load_pcm(job, a[0], start, end, 1)[0][:, 0]; n = SR // 100; x = x[:len(x) // n * n].reshape(-1, n)
+        if len(x): loud = np.clip((20 * np.log10(np.sqrt((x ** 2).mean(1)) + 1e-6) + 60) / 55, 0, 1)
+    talk = [(S["start"], S["end"], S["speaker"] or "") for A in (jload(job.p("audio.json")) or [])[:1] for S in A["speech"] if not S["unlikely"]]; names = sorted({s for *_, s in talk}); tick = next(k for k in (.1, .2, .5, 1, 2, 5, 10) if k * pps >= 60)
+    for r in range(rows):
+        s, y0 = start + r * span, 4 + r * h; e = min(end, s + span); w = round((e - s) * pps)
+        if w < 1: break
+        at = np.clip(np.searchsorted(t, s + (np.arange(w) + .5) / pps, side="right") - 1, 0, len(t) - 1)
+        for k, V in enumerate((up, level)): im.paste(Image.fromarray(V[at].transpose(1, 0, 2)).resize((w, lane), Image.BILINEAR), (4, y0 + 18 + k * (lane + 3)))
+        base = y0 + 18 + 2 * (lane + 3)
+        if loud is not None:
+            for i in range(w):
+                z = loud[int((s - start + i / pps) * 100):max(int((s - start + i / pps) * 100) + 1, int((s - start + (i + 1) / pps) * 100))]
+                if len(z): v = round(32 * float(z.max())); d.line((4 + i, base + 32 - v, 4 + i, base + 32), fill=(110, 200, 130))
+        for p, q, who in talk:
+            if q > s and p < e: c = VOICES[names.index(who) % len(VOICES)]; x0 = 4 + max(0, (p - s) * pps); d.rectangle((x0, base + 36, 4 + min(w, (q - s) * pps), base + 46), fill=c); d.text((x0 + 2, base + 34), who, fill=(0, 0, 0), font=font(11))
+        for k in range(math.ceil(s / tick - 1e-6), int(e / tick + 1e-6) + 1):
+            x = 4 + round((k * tick - s) * pps); d.line((x, y0 + 13, x, y0 + 18), fill=(255, 205, 80)); snd and d.line((x, base, x, base + 32), fill=(90, 90, 90)); d.text((x + 3, y0 + 1), ts(k * tick)[:-2 if tick < 1 else -4], fill=(255, 205, 80), font=f)
+        for i, (p, x, y) in enumerate(parts):
+            if s <= p < e and p > start: d.line((4 + (p - s) * pps, y0 + 18, 4 + (p - s) * pps, base - 3), fill=(255, 60, 60), width=1)
+    im.save(path, quality=88); return round(pps)
 
 def frame_at(job, n): return Image.open(job.p("keep", f"f{n:07d}.jpg")).convert("RGB")
 
@@ -414,6 +480,16 @@ def close_up(im, box):
     w, h = max((x1 - x0) * 1.35, short * .26), max((y1 - y0) * 1.35, short * .2); w, h = min(max(w, h * .9), W), min(max(h, w * .55), H)
     cx, cy = min(max((x0 + x1) / 2, w / 2), W - w / 2), min(max((y0 + y1) / 2, h / 2), H - h / 2)
     return im.crop((int(cx - w / 2), int(cy - h / 2), int(cx + w / 2), int(cy + h / 2)))
+
+def spoken(job):
+    """What is said from one picture to the next, for its label: talk(start, end)."""
+    L = sorted((w[1], S["speaker"] or "", w[0], S.get("background")) for T in jload(job.p("audio.json")) or [] for S in T["speech"] if not S["unlikely"] for w in S["words"])
+    def talk(a, b):
+        out, who = [], None
+        for t, sp, w, bg in L:
+            if a <= t < b and not bg: out += ([f"{sp}:"] if sp and sp != who else []) + [w]; who = sp
+        return " ".join(out)
+    return talk
 
 def stage_sheets(job, a):
     if not job.video: return
@@ -431,7 +507,7 @@ def stage_sheets(job, a):
         w, cols, _ = grid(min(per, max(len(items), 1)), aspect); w = min(w, 640); h = max(1, round(w / aspect))
         for s in range(0, len(items), per):
             part, nm = items[s:s + per], f"{name}_{s // per + 1:02d}"
-            draw_sheet([(i[0]() if callable(i[0]) else i[0], i[1], i[2]) for i in part], cols, w, h, job.p("sheets", nm + ".jpg"))
+            draw_sheet([(i[0]() if callable(i[0]) else i[0], i[1], i[2], *i[5:]) for i in part], cols, w, h, job.p("sheets", nm + ".jpg"))
             index.append(dict(sheet=nm, start=times[part[0][3]], end=times[part[-1][3]], frames=[i[3] for i in part]))
             for i in part: views.append(dict(frame=i[3], box=i[4], sheet=nm))
         return w
@@ -459,10 +535,10 @@ def stage_sheets(job, a):
         extra.append(dict(m, rank=m["strength"], norm=m["box"]))
     pick = pick_closeups(extra, len(whole), whole); done = {m["id"] for m in pick}
     slide([m for m in extra if m["id"] not in done and m["strength"] >= .6 and min(sides(m)) >= 16])
-    items = []
+    items = []; until = lambda i: times[whole[i + 1]] if i + 1 < len(whole) else fi["end"]; talk = spoken(job)
     for i, n in enumerate(whole):
-        hold = (times[whole[i + 1]] if i + 1 < len(whole) else fi["end"]) - times[n]
-        items.append((job.p("keep", f"f{n:07d}.jpg"), f"{ts(times[n])} s{shot_of[n]}" + (" CUT" if fr[n]["cut"] else "") + (f" +{hold:.1f}s" if hold >= 1.5 else "") + mark.get(n, ""), fr[n]["cut"], n, None))
+        hold = until(i) - times[n]
+        items.append((job.p("keep", f"f{n:07d}.jpg"), f"{ts(times[n])} s{shot_of[n]}" + (" CUT" if fr[n]["cut"] else "") + (f" +{hold:.1f}s" if hold >= 1.5 else "") + mark.get(n, ""), fr[n]["cut"], n, None, talk(times[n], until(i))))
     lay(items, "frames", 20, asp)
     items = []
     for m in sorted(pick, key=lambda m: m["first"]):
@@ -471,6 +547,9 @@ def stage_sheets(job, a):
             note = (f" for {dur}f" if dur and dur <= 2 * fi["fps"] else "") if len(m["show"]) == 1 else (" before", " after")[j] if len(m["show"]) == 2 and m["last"] - m["first"] < 3 else f" {j + 1}/{len(m['show'])}"
             items.append(((lambda n=n, m=m: close_up(frame_at(job, n), m["box"])), f"{ts(times[n])}{note} m{m['id']}", dur is not None and dur <= 6, n, m["box"]))
     if items: lay(items, "closeups", 30, 1.25)
+    if fi["end"] >= 1 and job.p("trace.npz").exists():
+        try: draw_trace(job, np.load(job.p("trace.npz")), 0.0, fi["end"], job.p("sheets", "trace.jpg")); index.append(dict(sheet="trace", start=0.0, end=fi["end"], frames=[]))
+        except Exception as e: log(f"  no motion trace: {type(e).__name__}: {e}")                    # an extra; never worth losing the run for
     jsave(job.p("sheets.json"), index); jsave(job.p("views.json"), views)
     fi.update(whole_shown=len(whole), closeups=len(items), moments_not_pictured=sum(m["strength"] >= .8 and m["id"] not in done and not shows(m) for m in extra), moments_read=read); jsave(job.p("frames.json"), fi)
     if job.p("review.json").exists(): job.p("review.json").unlink()     # notes belong to the sheets they were made from
@@ -1242,8 +1321,8 @@ def build(job):
 
 
 # ---------- commands ----------
-STAGES = [("frames", stage_frames), ("embedded", stage_embedded), ("text", stage_text), ("sheets", stage_sheets), ("audio", stage_audio)]
-VERSION = 3                # raise when results change, so old folders are redone
+STAGES = [("frames", stage_frames), ("embedded", stage_embedded), ("text", stage_text), ("audio", stage_audio), ("sheets", stage_sheets)]
+VERSION = 4                # raise when results change, so old folders are redone
 
 def fetch(url, out, res):
     out.mkdir(parents=True, exist_ok=True)
@@ -1335,11 +1414,25 @@ def cmd_strip(a):
         for p in tmp.iterdir(): im = cut_out(Image.open(p), a.crop); asp = im.width / im.height; im.save(p, quality=95)
         zoom = "_" + a.crop.replace(",", "-")
     if a.per_sheet < len(ns) <= 1.25 * a.per_sheet: a.per_sheet = len(ns)          # a few frames over is no reason for a second sheet
-    w, cols, _ = grid(min(a.per_sheet, len(ns)), asp); h = round(w / asp)
+    w, cols, _ = grid(min(a.per_sheet, len(ns)), asp); h = round(w / asp); talk = spoken(job); nxt = {n: fr[m]["t"] for n, m in zip(ns, ns[1:])}
     for k in range(0, len(ns), a.per_sheet):
         o = d / f"strip_{ns[k]:07d}-{ns[min(k + a.per_sheet, len(ns)) - 1]:07d}{zoom}.jpg"
-        draw_sheet([(tmp / f"f{n:07d}.jpg", f"{ts(fr[n]['t'])} #{n}", fr[n]["cut"]) for n in ns[k:k + a.per_sheet]], cols, w, h, o); print(o.resolve())
+        draw_sheet([(tmp / f"f{n:07d}.jpg", f"{ts(fr[n]['t'])} #{n}", fr[n]["cut"], talk(fr[n]["t"], nxt.get(n, fr[n]["t"] + .04))) for n in ns[k:k + a.per_sheet]], cols, w, h, o); print(o.resolve())
     shutil.rmtree(tmp); print(f"{len(ns)} frames" + ("" if a.fps else " (every frame in the range)"))
+
+def cmd_trace(a):
+    """Motion trace of a stretch, every frame, optionally of one part of the picture or through a chosen point."""
+    job = Job(a.dir); fr = job.frames(); d = job.p("zoom"); d.mkdir(exist_ok=True); s, e = parse_t(a.start), parse_t(a.end); ns = [f["n"] for f in fr if s - 1e-4 <= f["t"] <= e + 1e-4]
+    if len(ns) < 3: die("fewer than 3 frames in that range")
+    v = job.video; c = [float(x) for x in a.crop.split(",")] if a.crop else [0, 0, 1, 1]; w, h = c[2] * v["width"], c[3] * v["height"]; k = min(1.0, 640 / max(w, h)); W, H = max(16, round(w * k)), max(16, round(h * k))
+    vf = f"select='between(n,{ns[0]},{ns[-1]})'," + (f"{job.vf_display()}," if job.vf_display() else "") + f"crop={max(2, round(w))}:{max(2, round(h))}:{round(c[0] * v['width'])}:{round(c[1] * v['height'])}:exact=1,scale={W}:{H}:flags=area"
+    raw = run_bytes(["ffmpeg", "-nostdin", "-v", "error", "-i", job.src, "-map", f"0:{v['index']}", "-vf", vf, *passthrough(), "-frames:v", len(ns), "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"])
+    F = np.frombuffer(raw, np.uint8); F = F[:len(F) // (W * H * 3) * W * H * 3].reshape(-1, H, W, 3); sl = Slits(W, H, 300); L = [(i, *sl.cut(im)) for i, im in enumerate(F)]; t = np.array([fr[n]["t"] for n in ns[:len(F)]])
+    m = np.mean([cv2.resize(np.clip(cv2.absdiff(p, q).max(2).astype(np.float32) - 10, 0, 60), (sl.nx, sl.ny), interpolation=cv2.INTER_AREA) for p, q in zip(F, F[1:])], axis=0); x, y = sl.best(m)
+    if a.at: x, y = (min(n - 1, max(0, int(float(q) * n))) for q, n in zip(a.at.split(","), (sl.nx, sl.ny)))
+    o = d / f"trace_{ns[0]:07d}-{ns[-1]:07d}{'_' + a.crop.replace(',', '-') if a.crop else ''}{'_at' + a.at.replace(',', '-') if a.at else ''}.jpg"
+    draw_trace(job, dict(t=t, up=np.stack([q[1][:, x] for q in L]), level=np.stack([q[2][y] for q in L]), parts=[]), s, min(e, t[-1] + .04), o, rows=2, dense=240)
+    print(o.resolve()); print(f"{len(F)} frames, none skipped; upright line at x={(x + .5) / sl.nx:.2f}, level line at y={(y + .5) / sl.ny:.2f}" + (" of the crop" if a.crop else ""))
 
 def cmd_listen(a):
     job = Job(a.dir); s, e = parse_t(a.start), parse_t(a.end); idx = job.info["audio"][a.track - 1]
@@ -1372,6 +1465,7 @@ def main():
     p.add_argument("--res", type=int, default=1080, help="for links: preferred picture size"); p.add_argument("--force", action="store_true")
     p = add("frame", cmd_frame, "exact full-resolution frame(s)"); p.add_argument("dir"); p.add_argument("at", nargs="+", help="time (75.2, 1:15.2) or #frame"); p.add_argument("--crop", help="x,y,w,h as fractions 0-1; small areas are enlarged")
     p = add("strip", cmd_strip, "contact sheets of a time range, every frame unless --fps"); p.add_argument("dir"); p.add_argument("start"); p.add_argument("end"); p.add_argument("--crop", help="x,y,width,height as fractions: enlarge one part, e.g. the hands"); p.add_argument("--fps", type=float); p.add_argument("--per-sheet", type=int, default=20)
+    p = add("trace", cmd_trace, "motion trace of a time range: movement, loudness and speakers against time"); p.add_argument("dir"); p.add_argument("start"); p.add_argument("end"); p.add_argument("--crop", help="x,y,width,height as fractions: only this part"); p.add_argument("--at", help="x,y as fractions: where the two lines run")
     p = add("listen", cmd_listen, "second pass over a stretch of audio"); p.add_argument("dir"); p.add_argument("start"); p.add_argument("end"); p.add_argument("--track", type=int, default=1)
     p = add("seen", cmd_seen, "record what a contact sheet shows"); p.add_argument("dir"); p.add_argument("sheet", help="a sheet name, or: all"); p.add_argument("notes")
     p = add("status", cmd_status, "print the coverage report"); p.add_argument("dir")
