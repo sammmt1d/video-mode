@@ -30,13 +30,15 @@ def said(v): return next(x for x in map(json.loads, (l for l in (A / f"{v}.jsonl
 def grade(v):
     f = A / f"{v}.grade.json"
     if f.exists(): return
-    out, res = session("Two people described the same video. Break REFERENCE into its separate checkable facts about what is seen, heard, said or done (skip opinions, mood and interpretation). For each, say whether REPORT covers it (same fact, any wording), misses it, or contradicts it.\n\nREFERENCE:\n" + K[v] + "\n\nREPORT:\n" + said(v) + '\n\nAnswer with JSON only: [{"fact": "...", "verdict": "covered|missing|contradicted", "note": "what the report says instead, if contradicted"}, ...]', "/tmp")
+    old = W.parent / os.environ.get("FACTS", "-") / "described" / f"{v}.grade.json"; ref = K[v]       # same facts as an earlier version, so that the two can be compared
+    if old.exists(): ref = "(already broken into facts; keep exactly these, in this order)\n" + "\n".join("- " + x["fact"] for x in json.loads(old.read_text()))
+    out, res = session("Two people described the same video. Break REFERENCE into its separate checkable facts about what is seen, heard, said or done (skip opinions, mood and interpretation). For each, say whether REPORT covers it (same fact, any wording), misses it, or contradicts it.\n\nREFERENCE:\n" + ref + "\n\nREPORT:\n" + said(v) + '\n\nAnswer with JSON only: [{"fact": "...", "verdict": "covered|missing|contradicted", "note": "what the report says instead, if contradicted"}, ...]', "/tmp")
     t = res.get("result", ""); f.write_text(json.dumps(json.loads(t[t.index("["):t.rindex("]") + 1]), indent=1)); print(v, "graded", flush=True)
 if what in ("ask", "grade"):
-    with ThreadPoolExecutor(3) as ex: list(ex.map(ask if what == "ask" else grade, sorted(K)))
+    with ThreadPoolExecutor(3) as ex: list(ex.map(ask if what == "ask" else grade, sys.argv[4:] or sorted(K)))
 if what == "show":
     n = dict(covered=0, missing=0, contradicted=0)
-    for v in sorted(K):
+    for v in sys.argv[4:] or sorted(K):
         if not (A / f"{v}.grade.json").exists(): continue
         for x in json.loads((A / f"{v}.grade.json").read_text()):
             n[x["verdict"]] = n.get(x["verdict"], 0) + 1

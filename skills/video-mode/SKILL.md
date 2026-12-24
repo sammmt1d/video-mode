@@ -24,8 +24,10 @@ You cannot play video. This tool turns one into pictures, text and times you can
    - `vx frame <dir> 0:15.2 --crop 0.5,0.8,0.5,0.2` one exact full-resolution frame, or an enlarged part (x, y, width, height as fractions)
    - `vx listen <dir> 0:10 0:15` hears a stretch again on its own
    - `vx find <dir> "word"` searches everything
-4. **Save what you saw:** `vx seen <dir> all "<timed notes of what happens in the picture>"`. This puts it on the timeline, so follow-up questions need no second viewing. Only after you have actually read the sheets.
-5. **Answer the question that was asked**, with times. With no question, give: what the video is, what happens in order, what is said, on-screen text that matters, sound, and anything uncertain.
+4. **Save what you saw:** `vx seen <dir> all "<notes>"`, only after you have actually read the sheets. One line per shot, starting with its time: who or what is in it (how many people, clothes, hair, colours, anything that tells them apart), where (place, background, objects), what happens from its first picture to its last, and text. The command answers with any shot that has no line yet; look at those again and add them with `vx seen <dir> more "<notes>"` until every shot is described (a line with the same time replaces the old one). It may also print CHECK FOR MOVEMENT with one picture of shots you described as if nothing happened in them: look, and correct the line if something walks, turns or shifts. Never write "stands", "sits" or "is still" from two or three pictures alone. The notes go on the timeline, so follow-up questions need no second viewing.
+5. **Answer, once and completely.**
+   - A specific question: answer it first, with the evidence and times.
+   - "What happens?", or no question: two or three sentences on what the video is, then the full account in time order taken from your notes, then sound and music, then anything uncertain. Every shot appears, short ones too; only repeats may be merged. Keep the looks, places, objects, numbers and on-screen text that your notes hold. What you noted but leave out is lost to the person, who should not have to ask again.
 
 For follow-ups use the same folder: `timeline.md` and `vx find` first, then `strip` or `frame` for new details. Running `vx run` again returns at once.
 

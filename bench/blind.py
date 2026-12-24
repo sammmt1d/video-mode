@@ -26,8 +26,9 @@ def prep():
     for v in vids: one(v)
 
 def ask():
-    A.mkdir(exist_ok=True)
+    A.mkdir(exist_ok=True); stop = []
     def one(v):
+        if stop: return
         f = A / f"{v}.jsonl"
         if f.exists() and '"type":"result"' in f.read_text(): return
         while not (W / f"{v}.log").exists(): time.sleep(3)              # still being analysed
@@ -36,6 +37,8 @@ def ask():
              "Every question has exactly one best option. Work as you would for someone who will not ask twice. When done, give for each question one or two sentences of evidence with times, then end with one line of JSON and nothing after it, "
              'for example {"1": ["B", 90], "2": ["D", 55]}: the letter and how sure you are in percent.')
         t = time.time(); r = subprocess.run(["claude", "-p", p, "--output-format", "stream-json", "--verbose", "--strict-mcp-config", "--disallowedTools", "Write,Edit,WebSearch,WebFetch,Agent,Task", "--allowedTools", f"Read,Bash(bash {S}/scripts/vx:*),Bash(bash skill/scripts/vx:*),Bash(cd:*),Bash(ls:*),Bash(cat:*)", "--add-dir", str(W), "--max-turns", "40"], cwd=W, capture_output=True, text=True, timeout=1500, stdin=subprocess.DEVNULL)
+        res = next((x for x in map(json.loads, (l for l in r.stdout.splitlines() if l.startswith("{"))) if x.get("type") == "result"), {})
+        if not res or res.get("is_error"): stop.append(1); return print(v, "NOT ANSWERED, nothing recorded:", str(res.get("result"))[:100], flush=True)       # e.g. a usage limit: no attempt was made
         f.write_text(r.stdout); print(v, f"{time.time() - t:.0f}s", (r.stderr or "")[-200:], flush=True)
     with ThreadPoolExecutor(PAR) as ex: list(ex.map(one, vids))
 

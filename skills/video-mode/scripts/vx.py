@@ -189,6 +189,20 @@ class Slits:
         m = np.clip(m - np.median(m), 0, None); c, r = m.sum(0), m.sum(1); wide = lambda v, n: cv2.resize(cv2.blur(v[None].astype(np.float32), (3, 1)), (n, 1), interpolation=cv2.INTER_AREA)[0]
         return int(wide(c, self.nx).argmax()), int(wide(r, self.ny).argmax())
 
+def own_movement(maps, cuts, times, end):
+    """Per shot: how strongly something moves by itself, and where. Not exact enough to be stated as a fact (depth looks like movement when the
+    camera travels), but good enough to say which shots deserve a second look: [(start, end, strength, [x, y, w, h])]."""
+    edges = sorted({0, len(maps), *(int(n) for n in np.flatnonzero(cuts))}); out = []; gh, gw = maps.shape[1:]
+    for a, b in zip(edges, edges[1:]):
+        p, q = float(times[a]), float(times[b]) if b < len(times) else float(end)
+        if q - p < .5 or b - a < 4: continue
+        step = max(1, round(.1 * (b - a) / (q - p))); m = maps[a + 1:b].astype(np.float32); m = np.stack([m[i:i + step].max(0) for i in range(0, len(m), step)]); share = (m > 12).mean(0); hot = (share > .2).astype(np.uint8)
+        if hot.sum() < 2: continue
+        n, lab, st, _ = cv2.connectedComponentsWithStats(cv2.dilate(hot, np.ones((3, 3), np.uint8))); best = sorted(range(1, n), key=lambda i: -float((share * (lab == i)).sum()))[:2]
+        x0, y0 = min(st[i][0] for i in best) / gw, min(st[i][1] for i in best) / gh; x1, y1 = max(st[i][0] + st[i][2] for i in best) / gw, max(st[i][1] + st[i][3] for i in best) / gh
+        out.append((round(p, 3), round(q, 3), round(float((share * hot).sum()) / hot.size * 100, 2), [round(float(v), 3) for v in (x0, y0, x1 - x0, y1 - y0)]))
+    return out
+
 def trace_lines(slit, lines, maps, cuts, times):
     """For each shot, or 12 s of a long one, the two lines that cross the most movement of their own (the camera's is taken out of `maps`)."""
     edges = sorted({0, len(maps), *(int(n) for n in np.flatnonzero(cuts))}); parts = []
@@ -384,7 +398,7 @@ def stage_frames(job, a):
         for i, (t, _, h) in enumerate(meta): w.writerow([i, f"{t:.6f}", h, int(cuts[i]), f"{whole[i]:.2f}", f"{moves[i][0]:.1f}", f"{moves[i][1]:.1f}", int(maps[i].max()), f"{maps[i].mean():.2f}"])
     chosen = {id(e) for e in real}
     jsave(job.p("moments.json"), [dict(id=i, time=e["time"], first=e["a"], last=e["b"], gone=e["gone"], gone_frame=e.get("off"), box=e["norm"], strength=round(e["rank"], 2), show=e["show"], at=e["at"], undo_of=e.get("was"), kept=id(e) in chosen) for i, e in enumerate(ev)])
-    jsave(job.p("frames.json"), dict(camera=[(round(p, 3), round(q, 3), w) for p, q, w in camera_moves(cam, times, cuts, whole)], decoded=T, packets=job.video["packets"], unique=len({m[2] for m in meta}), whole=picks, read=read, kept=len(keep), cuts=int(cuts.sum()), moments=len(ev), moments_kept=len(real), end=end, fps=round(fps, 3),
+    jsave(job.p("frames.json"), dict(own=own_movement(maps, cuts, times, end), camera=[(round(p, 3), round(q, 3), w) for p, q, w in camera_moves(cam, times, cuts, whole)], decoded=T, packets=job.video["packets"], unique=len({m[2] for m in meta}), whole=picks, read=read, kept=len(keep), cuts=int(cuts.sum()), moments=len(ev), moments_kept=len(real), end=end, fps=round(fps, 3),
                                      decode_errors=sum(1 for _ in open(job.p("decode_errors.log")))))
     log(f"  {T} frames checked in {time.time() - t0:.1f}s: {int(cuts.sum())} cuts, {len(real)} sudden changes, {len(keep)} frames kept")
 
@@ -1172,7 +1186,8 @@ def events(job):
     by = {}
     for s in jload(job.p("sheets.json")) or []:
         if s["sheet"] in rv: by.setdefault(rv[s["sheet"]], []).append(s)
-    ev += [(min(s["start"] for s in S), max(s["end"] for s in S), "SEEN", n) for n, S in by.items()]
+    for n, S in by.items():
+        L = timed(n); ev += [(t, u, "SEEN", x) for (t, x), u in zip(L, [max(q, p) for (p, _), (q, _) in zip(L, L[1:])] + [max(L[-1][0], max(s["end"] for s in S))])]
     rank = dict(CHAPTER=0, CUT=1, SEEN=2)
     return sorted(ev, key=lambda e: (round(e[0], 3), rank.get(e[2], 3)))
 
@@ -1444,12 +1459,64 @@ def cmd_listen(a):
     run(["ffmpeg", "-nostdin", "-y", "-v", "error", "-i", job.src, "-map", f"0:{idx}", "-af", f"aresample=async=1:first_pts=0,atrim={s}:{e}", "-f", "wav", o.with_suffix(".wav")])
     run(["ffmpeg", "-nostdin", "-y", "-v", "error", "-i", o.with_suffix(".wav"), "-lavfi", "showspectrumpic=s=1400x500:scale=log", o]); print(o.resolve())
 
+def timed(notes):
+    """Notes split into (time, text) entries: each starts with a time, at the start of a line or a sentence."""
+    out = []
+    for x in re.split(r"\n+|(?<=[.;,!?])\s+(?=\d+:\d\d)", notes.strip()):
+        m = re.match(r"[\s*-]*(\d+:\d\d(?:\.\d+)?)", x)
+        if m or not out: out.append([parse_t(m[1]) if m else 0.0, x.strip(" -*")])
+        else: out[-1][1] += " " + x.strip()
+    return out
+
+def undescribed(job, notes):
+    """Shots, and stretches of more than 12 s, that no time or shot number in the notes falls into."""
+    fr, end = job.frames(), (jload(job.p("frames.json")) or {}).get("end", 0); starts = [0.0] + [f["t"] for f in fr if f["cut"]]; said = set()
+    for m in re.finditer(r"\bs(\d+)(?:\s*(?:-|to|\u2013)\s*s?(\d+))?\b", notes): said |= set(range(int(m[1]), int(m[2] or m[1]) + 1))
+    span = [(parse_t(m[1]), parse_t(m[2])) for m in re.finditer(r"(\d+:\d\d(?:\.\d+)?)\s*(?:-|to|\u2013)\s*(\d+:\d\d(?:\.\d+)?)", notes)]
+    t = [parse_t(x) for x in re.findall(r"\d+:\d\d(?:\.\d+)?", notes)]; whole = {parse_t(x) for x in re.findall(r"\d+:\d\d(?![.\d])", notes)}; out = []
+    for k, (p, q) in enumerate(zip(starts, starts[1:] + [end]), 1):
+        if q - p < .25: continue
+        inside = sorted(x for x in t if p - .12 <= x < q - .02 or x in whole and int(p) == x and sum(int(z) == x for z in starts) == 1)          # "0:12" may stand for a cut at 0:12.7
+        quick = q - p < 1 and any(u - .15 <= p and q <= v + 1 for u, v in span)                       # a burst of quick shots may share one entry
+        if not inside and not quick and k not in said: out.append(f"s{k} {ts(p)[:-2]}-{ts(q)[:-2]}")
+        elif q - p > 12:
+            e = [p, *inside, q]; out += [f"{ts(u)[:-4]}-{ts(v)[:-4]}" for u, v in zip(e, e[1:]) if v - u > 12]
+    return out
+
+ACTS = r"\b(?:go(?:es|ing)?\b|com(?:e|es|ing)\b|head(?:s|ing)\b|walk|wad|run|ran\b|jog|skat|ski(?:s|es)?\b|rid(?:e|ing)|driv|fl(?:y|ies|ew)|swim|crawl|danc|step|mov|turn|spin|rotat|roll|rais|lift|lower|swing|sway|wav(?:e|ing)|reach|pull|push|throw|toss|catch|pass|cross|slid|drop|fall|jump|leap|hop|climb|shak|nod|point|open|clos(?:e|es|ing)\b|pour|cut(?:s|ting)|stir|pick|put|plac|grab|tak|giv|hand(?:s|ing)\b|bend|lean|kneel|crouch|rise|stand(?:s|ing) up|sit(?:s|ting) down|hug|kiss|clap|play|typ|writ|draw|press|tap|scroll|swip|enter|leav|exit|approach|follow|chas|fight|hit|kick|punch|bounc|flash|blink|grow|shrink|appear|vanish|disappear|zoom|pan|gestur|strok|unbox|join|fix|attach|remov|sip|drink|eat|bit|chew|laugh|sing|speak|talk|say|smil)"
+
+def static_claims(job, notes):
+    """Notes that describe a shot without any movement although the pictures show some: [(start, end, box, note)], strongest first."""
+    L = timed(notes); out = []
+    for p, q, z, box in (jload(job.p("frames.json")) or {}).get("own", []):
+        own = [x for t, x in L if p - .12 <= t < q - .02 or t == int(p)]
+        if own and z >= .4 and not any(re.search(ACTS, re.sub(r"(?:snow|rain|water|leaves)\w* (?:is |are )?falling|falling (?:snow|rain|leaves)", "", x, flags=re.I), re.I) for x in own): out.append((z, p, q, box, own[0]))
+    return [x[1:] for x in sorted(out, reverse=True)[:7]]
+
+def check_sheet(job, C):
+    """One row of five pictures, first to last, for each shot in question, cut to where the movement is."""
+    fr = job.frames(); T = np.array([f["t"] for f in fr]); pick = [[int(np.searchsorted(T, p + (q - p) * k)) for k in (.03, .27, .5, .73, .96)] for p, q, *_ in C]; tmp = job.p("zoom", "new"); shutil.rmtree(tmp, ignore_errors=True); tmp.mkdir(parents=True)
+    ns = sorted({min(n, len(T) - 1) for r in pick for n in r}); extract(job, ns, tmp, "jpg"); items = []
+    for (p, q, box, _), r in zip(C, pick):
+        x, y, w, h = box; W, H = max(w * 1.15, .4), max(h * 1.15, .4); W = H = min(1, max(W, H)); x0, y0 = min(max(x + w / 2 - W / 2, 0), 1 - W), min(max(y + h / 2 - H / 2, 0), 1 - H)
+        items += [(cut_out(Image.open(tmp / f"f{min(n, len(T) - 1):07d}.jpg"), f"{x0},{y0},{W},{H}"), ts(T[min(n, len(T) - 1)]), k == 0) for k, n in enumerate(r)]
+    asp = job.video["width"] / job.video["height"]; w = int(min(384, 1490 / len(C) * asp)); o = job.p("zoom", "check.jpg"); draw_sheet(items, 5, w, round(w / asp), o); shutil.rmtree(tmp); return o
+
 def cmd_seen(a):
-    job = Job(a.dir); sh = [s["sheet"] for s in jload(job.p("sheets.json")) or []]; names = sh if a.sheet == "all" else [a.sheet]
+    job = Job(a.dir); sh = [s["sheet"] for s in jload(job.p("sheets.json")) or []]; names = sh if a.sheet in ("all", "more") else [a.sheet]
     if not set(names) <= set(sh): die(f"no {a.sheet}; the sheets are {', '.join(sh)}")
     if len(a.notes.split()) < 5: die("write down what the sheet shows, not just that it was viewed")
-    rv = jload(job.p("review.json")) or {}; rv.update({n: a.notes for n in names}); jsave(job.p("review.json"), rv); build(job)
-    left = [s for s in sh if s not in rv]; print(f"{len(rv)} of {len(sh)} sheets viewed" + (f"; next: {job.p('sheets', left[0] + '.jpg').resolve()}" if left else "; all done"))
+    rv = jload(job.p("review.json")) or {}; first = not rv
+    if a.sheet == "more" and rv:                                                    # a line with the same time replaces the old one
+        new = timed(a.notes); a.notes = "\n".join(x for _, x in sorted([v for v in timed("\n".join(dict.fromkeys(rv.values()))) if not any(abs(v[0] - t) < .06 for t, _ in new)] + new, key=lambda v: v[0]))
+    rv.update({n: a.notes for n in names}); jsave(job.p("review.json"), rv); build(job)
+    left = [s for s in sh if s not in rv]
+    if left: return print(f"{len(rv)} of {len(sh)} sheets viewed; next: {job.p('sheets', left[0] + '.jpg').resolve()}")
+    miss = undescribed(job, "\n".join(dict.fromkeys(rv.values()))) if job.video else []
+    print("All sheets viewed. " + (f"NOT DESCRIBED YET ({len(miss)}): {', '.join(miss)}. Look at these again and add them: vx seen <dir> more \"<timed notes>\"" if miss else "Every shot is described."))
+    if first and job.video and (C := static_claims(job, a.notes)):
+        print(f"CHECK FOR MOVEMENT: something moves in these shots, but your notes describe none. Look at {check_sheet(job, C).resolve()} (one row per shot, first to last), and where it does move, replace the line with vx seen <dir> more, using the same time:")
+        for p, q, _, x in C: print(f"  {ts(p)[:-2]}-{ts(q)[:-2]}  you wrote: {x[:110]}")
 
 def cmd_status(a): print(build(Job(a.dir)))
 
