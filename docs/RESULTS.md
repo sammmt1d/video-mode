@@ -58,7 +58,59 @@ All 15 worked: 67 of 67 planted things, 53 of 54 lines (the miss is tiny print i
 
 Everyday sounds: 36 of 40 named correctly.
 
-## Real footage: does Claude answer correctly?
+## Real videos
+
+Videos and questions made by other people (Daily-Omni, Video-MME, Perception Test, TempCompass, WorldSense, MotionBench; English, 1 to 180 s).
+A fresh Claude session gets the skill, the video and the questions, nothing else, and answers once. Scores are against the official answers as they are,
+also where those look wrong. Sessions stopped by a usage limit before answering were not attempts and were run later.
+
+### Questions with one right answer
+
+| Set | Use | Version | Right |
+|---|---|---|---|
+| dev1, 26 videos | development | before this work | 54 of 58 (93%) |
+| dev2, the first 11 of 40 videos (counting, order) | development | before / with motion trace | 8 of 12 / 8 of 12 |
+| **sealed, first half, 26 videos** | never seen before | 2.1 except the last note checks | **48 of 58 (83%)** |
+| **sealed, second half, 26 videos** | never seen before | **2.1 final** | **54 of 63 (86%)** |
+
+Sealed together: **102 of 121 (84%)**; 85 of the 90 answers given with 90% certainty or more were right. The halves differ by less than chance would explain, so
+this is not proof that the last changes helped. The set is now used up; a future version needs a new one.
+
+### "What happens in this video?"
+
+The answer is compared, fact by fact, with a description by the authors of the WorldSense set.
+
+| Videos | Use | Version | Facts covered |
+|---|---|---|---|
+| open1, all 10 | unseen | motion trace, old answer rules | 162 of 338 (48%) |
+| open1, 5 of them, same facts | development | old / with completeness check | 88 / 129 of 187 (47% / 69%) |
+| **open2, 8** | unseen | with completeness check | **214 of 310 (69%)** |
+| open2, 3 worst, same facts | development | same / stricter notes | 86 / 93 of 143 |
+| **open3, 6** | unseen | **final**, but for one counting rule | **114 of 170 (67%)**, main facts 73 of 101 (72%) |
+
+Verified: the completeness check and the fuller answer (48% to 67-69% on new videos). Not verified: the stricter note rules (a small gain in development, none on new videos).
+
+Where the 74 facts missing in open2 were lost, by my own reading: 40 visible in the pictures but never written down, 19 written down but left out of the answer,
+14 wrong or untestable in the reference, 1 unreadable (a signature). None through wrong order. Most contradictions that could be checked against the video were errors
+in the reference; ours were an elk "standing" that walks and a man "sorting" an antler he is striking. Both kinds now trigger a second look.
+
+### Counting repetitions
+
+20 clips with official counts, two fresh sessions that saw nothing else: motion trace alone 10 exact, 15 within one; 20 stills per clip 9 exact, 12 within one, at three times the usage.
+Answers given with 80% certainty or more were all right (6 of 6 and 3 of 3). Fast small repeats (a screwdriver turned 15 times) still fail.
+
+### Tried and dropped
+
+- Counting by calculation from the movement: 36-40% exact. Too unreliable to state.
+- Movement written out as text ("moves left 6%"): wrong when the camera moves. Kept only as a trigger for a second look.
+- Trace lines on steady instead of strongest movement: 8 instead of 10 of 20 exact.
+- 60% more pictures: 38 instead of 35 of 69 facts, within chance, for about a fifth more usage.
+
+### Usage and speed
+
+A question set per video took about 10 pictures and half a minute. Processing: 910 s for 1,042 s of real video. Clean install plus a first 16-second video: 42 s.
+
+## Earlier: MotionBench only, answered in the development chat
 
 MotionBench questions (fine movement, counting, order, camera), drawn at random and answered from the tool's output before the official answers were opened.
 
@@ -77,6 +129,8 @@ MotionBench questions (fine movement, counting, order, camera), drawn at random 
 - Sound names are estimates; clicks and edits are often labelled as sounds.
 - Camera lines follow the background. When the camera travels round something close, they can name the wrong sideways direction.
 - YouTube, Instagram and Vimeo often refuse cloud machines. The file itself always works.
+- Open answers leave out about a third of what a detailed description holds, mostly small actions in busy scenes and background details.
+- Counting fast, small repeats; far-off objects; which way a vehicle moves when seen from inside.
 - Never tested on Windows.
 - Each picture sheet costs Claude roughly 3,900 tokens: 4 sheets for a 5-second clip, about 15 for three minutes.
 

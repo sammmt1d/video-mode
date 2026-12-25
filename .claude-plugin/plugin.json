@@ -1,5 +1,5 @@
 {
   "name": "video-mode",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Lets Claude watch and listen to short English videos (up to 3 minutes): every frame checked, brief flashes and small details picked out, speech with speakers, on-screen text, sounds, all on one timeline. Say \"video mode on\"."
 }
