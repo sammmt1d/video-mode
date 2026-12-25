@@ -25,7 +25,14 @@ Everything runs on the machine Claude Code runs on, with free tools. Nothing is 
 
 ## Install
 
-Add the plugin (`video-mode.plugin`, or this repository) in Claude Code. The first video installs the tools into `~/.cache/video-mode`
+In Claude Code:
+
+```
+/plugin marketplace add sammmt1d/video-mode
+/plugin install video-mode@video-mode
+```
+
+or upload the file `video-mode.plugin` made by `bash build.sh`. The first video installs the tools into `~/.cache/video-mode`
 (about 1.4 GB). Needs Linux or macOS, Python 3.10+, and ffmpeg.
 
 ## Folders
