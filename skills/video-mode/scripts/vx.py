@@ -947,7 +947,7 @@ def stage_audio(job, a):
         else:
             T["sounds"] = [dict(start=round(s, 2), end=round(min(e, dur), 2), label=n, peak=p, group=i) for i, (s, e, L) in enumerate(G["events"]) for n, p in L[:4]]
             T["level_curve_db"] = [round(r[1] - 20 * math.log10(gain), 1) for r in G["rows"]]; T["unnamed_sounds"] = [[round(s, 2), round(min(e, dur), 2), G["guess"].get(s, [])] for s, e, L in G["events"] if not L]
-        if rec is None and all((MODELS / m).exists() for m in ("silero_vad.onnx", "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8")): rec = Listener()
+        if rec is None and all((MODELS / m).exists() for m in ("silero_vad.onnx", *(f"sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8/{n}" for n in ("encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt")))): rec = Listener()
         if rec is None: T["problems"].append("speech model missing: speech was NOT transcribed")
         else:
             voices = [(s, e) for s, e, L in (G or {}).get("events", []) if voice_p(L) >= .5]; seg = speech_regions(x, G)
@@ -1383,6 +1383,7 @@ def cmd_run(a):
                 snd.join()
                 if snd.exitcode: log(f"audio stage FAILED (exit {snd.exitcode}); run the same command again to retry it")
                 else: done("audio")
+                if any("model missing" in p for T in jload(job.p("audio.json")) or [] for p in T["problems"]): state.pop("audio", None); jsave(out / "state.json", state)      # hear it again once the model is there
             else: log(f"{name} ..."); fn(job, a); done(name)
     finally:
         if snd and snd.is_alive(): snd.terminate()

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # First-use install, about 1.4 GB: Python packages from PyPI; free speech, sound and voice models from Hugging Face, with the
-# sherpa-onnx GitHub releases as a second source. Everything is fetched at the same time and checked against a pinned checksum.
+# sherpa-onnx GitHub releases as a second source. Everything is fetched at the same time, by fixed revision ("main" can change any day),
+# and checked against a pinned checksum.
 # Safe to re-run. A model that cannot be fetched is reported and skipped; vx.py then lists it as a coverage gap.
 set -uo pipefail
 H="${VIDEO_MODE_HOME:-$HOME/.cache/video-mode}"; M="$H/models"; mkdir -p "$M"; rm -f "$H/.failed"
@@ -25,28 +26,30 @@ python_() {
 }
 sum() { (sha256sum "$1" 2>/dev/null || shasum -a 256 "$1") | cut -d' ' -f1; }
 get() { # sha256, place under models/, then one or more sources
-  local want="$1" to="$M/$2" u; shift 2
+  local want="$1" to="$M/$2" u t why=""; shift 2
   [ -e "$to" ] && return 0
   mkdir -p "$(dirname "$to")"
-  for u in "$@"; do
-    curl -fsSL --retry 3 --connect-timeout 20 -o "$to.part" "$u" && [ "$(sum "$to.part")" = "$want" ] && { mv "$to.part" "$to"; return 0; }
-  done
-  rm -f "$to.part"; say "WARNING: could not get $(basename "$to")"; echo "$to" >> "$H/.missing"
+  for t in 1 2; do for u in "$@"; do                    # twice, because a big download can break off half way
+    if ! why=$(curl -fsSL --retry 3 --connect-timeout 20 -o "$to.part" "$u" 2>&1); then why="download failed: ${why:-unknown reason}"; continue; fi
+    [ "$(sum "$to.part")" = "$want" ] && { mv "$to.part" "$to"; return 0; }
+    why="the file at the source is not the tested version"
+  done; sleep 1; done
+  rm -f "$to.part"; say "WARNING: could not get $(basename "$to") ($why)"; echo "$to" >> "$H/.missing"
 }
 rm -f "$H/.missing"; say "installing (first use only)"
 HF=https://huggingface.co; GH=https://github.com/k2-fsa/sherpa-onnx/releases/download
 P=sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8; C=sherpa-onnx-ced-base-audio-tagging-2024-04-19; N=sherpa-onnx-pyannote-segmentation-3-0
 system & python_ &
-get 92a10bd9c23936ea0566c29f963bc57c2a5df4261b6a8921c39abea66557ca8b $P/encoder.int8.onnx $HF/csukuangfj/$P/resolve/main/encoder.int8.onnx &
-get 4d097bae3bac5c96018d5293ba39f1b657296102b142affda40378f38b020f41 $P/decoder.int8.onnx $HF/csukuangfj/$P/resolve/main/decoder.int8.onnx &
-get 77a29f3e5ac7d37074e0af465391b80f314015d5b97f0f90c6c7767f1d56f428 $P/joiner.int8.onnx $HF/csukuangfj/$P/resolve/main/joiner.int8.onnx &
-get ec182b70dd42113aff6c5372c75cac58c952443eb22322f57bbd7f53977d497d $P/tokens.txt $HF/csukuangfj/$P/resolve/main/tokens.txt &
-get 05c59be9615f6e24a34534ab8d7be782c912ac241d5ed73989b75177becdd312 $C/model.int8.onnx $HF/k2-fsa/$C/resolve/main/model.int8.onnx &
-get cdd1049833c4b86127c2773ac0d14a2754b6a6d0d1798002ed5c66e699708429 $C/class_labels_indices.csv $HF/k2-fsa/$C/resolve/main/class_labels_indices.csv &
-get 220ad67ca923bef2fa91f2390c786097bf305bceb5e261d4af67b38e938e1079 $N/model.onnx $HF/csukuangfj/$N/resolve/main/model.onnx &
-get 9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6 silero_vad.onnx $GH/asr-models/silero_vad.onnx &
-get ce2c5db3fb2c438f1d58de35577c951bc27ea0d41ef74968de4a480a1a59e39b wespeaker_en_voxceleb_resnet34_LM.onnx $HF/csukuangfj/speaker-embedding-models/resolve/main/wespeaker_en_voxceleb_resnet34_LM.onnx $GH/speaker-recongition-models/wespeaker_en_voxceleb_resnet34_LM.onnx &
-get 3fa85c7bb2537ced4bb7acb2ea91255c7d6b222fd3d0fae5088e8a3999a963fd convtasnet_sepnoisy_16k.onnx $HF/iamdgarcia/ConvTasNet_Libri2Mix_sepnoisy_16k-onnx/resolve/main/convtasnet_sepnoisy_16k.onnx &
+get 92a10bd9c23936ea0566c29f963bc57c2a5df4261b6a8921c39abea66557ca8b $P/encoder.int8.onnx $HF/csukuangfj/$P/resolve/84b478d541cdbf0c296a7ab5f1e20a6f8f998114/encoder.int8.onnx &
+get 4d097bae3bac5c96018d5293ba39f1b657296102b142affda40378f38b020f41 $P/decoder.int8.onnx $HF/csukuangfj/$P/resolve/84b478d541cdbf0c296a7ab5f1e20a6f8f998114/decoder.int8.onnx &
+get 77a29f3e5ac7d37074e0af465391b80f314015d5b97f0f90c6c7767f1d56f428 $P/joiner.int8.onnx $HF/csukuangfj/$P/resolve/84b478d541cdbf0c296a7ab5f1e20a6f8f998114/joiner.int8.onnx &
+get ec182b70dd42113aff6c5372c75cac58c952443eb22322f57bbd7f53977d497d $P/tokens.txt $HF/csukuangfj/$P/resolve/84b478d541cdbf0c296a7ab5f1e20a6f8f998114/tokens.txt &
+get 05c59be9615f6e24a34534ab8d7be782c912ac241d5ed73989b75177becdd312 $C/model.int8.onnx $HF/k2-fsa/$C/resolve/6c64f5ae637788ad51e138fdaaa4a49686b4eb91/model.int8.onnx &
+get cdd1049833c4b86127c2773ac0d14a2754b6a6d0d1798002ed5c66e699708429 $C/class_labels_indices.csv $HF/k2-fsa/$C/resolve/6c64f5ae637788ad51e138fdaaa4a49686b4eb91/class_labels_indices.csv &
+get 220ad67ca923bef2fa91f2390c786097bf305bceb5e261d4af67b38e938e1079 $N/model.onnx $HF/csukuangfj/$N/resolve/9403a6902bb58e3d5ae8c7e77c3422de279db2e0/model.onnx &
+get 9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6 silero_vad.onnx $GH/asr-models/silero_vad.onnx $HF/R4kSo1997/sherpa-onnx-silero-vad-v5/resolve/4a6e5a75370a3ca741c950f8feda0dbed11c18ac/silero_vad.onnx &
+get ce2c5db3fb2c438f1d58de35577c951bc27ea0d41ef74968de4a480a1a59e39b wespeaker_en_voxceleb_resnet34_LM.onnx $HF/csukuangfj/speaker-embedding-models/resolve/7829dca2f727a909e19d85983779c16db91a8f98/wespeaker_en_voxceleb_resnet34_LM.onnx $GH/speaker-recongition-models/wespeaker_en_voxceleb_resnet34_LM.onnx &
+get 3fa85c7bb2537ced4bb7acb2ea91255c7d6b222fd3d0fae5088e8a3999a963fd convtasnet_sepnoisy_16k.onnx $HF/iamdgarcia/ConvTasNet_Libri2Mix_sepnoisy_16k-onnx/resolve/da34e6715813c8825f2b238977b35ebdf21e3c7e/convtasnet_sepnoisy_16k.onnx &
 wait
 [ -e "$H/.failed" ] && exit 1
 # second source for whole model folders

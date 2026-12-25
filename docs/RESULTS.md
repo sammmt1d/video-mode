@@ -122,6 +122,13 @@ MotionBench questions (fine movement, counting, order, camera), drawn at random 
 
 25 of 33 in all, a small sample. It shows that finding the moment is now rarely the problem; reading fine movement correctly still sometimes is.
 
+## Installing on a new machine (2.1.1)
+
+On Dec 24, 2026 the publisher of the speech model replaced its file. The installer of 2.1.0 asked for the newest file, found it was not the tested one, refused it, and
+left a new machine without speech transcription. The clean-install test of 2.1.0 had not noticed, because its clip had no speech. 2.1.1 asks for the tested revision of every model.
+Checked: clean install with all models in 8 s; four hard speech recordings give the same results as in the table above (3.5/6.6, 6.2/5.5, 3.4/3.4, 3.3/3.3); with the speech
+model made unreachable, the gap is reported, sounds are still analysed, and the next run adds the speech.
+
 ## Known limits
 
 - Claude looks at still pictures. Every frame is compared by the tool, but only the chosen ones are looked at. Very busy clips can still hide a blip or a fast object.

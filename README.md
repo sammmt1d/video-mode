@@ -42,6 +42,14 @@ or upload the file `video-mode.plugin` made by `bash build.sh`. The first video 
 - `bench/` benchmark: `fetch.py` (samples), `make.py` (clips with known answers), `go.sh` (run), `score.py` (score), `formats.py` (file formats); on real videos: `real.py` (draw questions), `blind.py` (first-attempt answers by fresh sessions), `describe.py` (completeness), `counttest.py` (counting)
 - `docs/RESULTS.md` measured results, known limits and decisions
 
+## Versions
+
+| Version | Commit | What changed |
+|---|---|---|
+| 2.1.1 | newest | Models are fetched by fixed revision; a missing speech model is reported, retried and filled in later |
+| 2.1.0 | `045f01fc8a` | Motion trace, completeness and movement checks, tests on real videos. Its installer can no longer fetch the speech model since the publisher replaced the file on Dec 24, 2026 |
+| 1.0.0 | `030ff2543e` | First complete version |
+
 ## Rebuild the plugin file
 
 ```bash
