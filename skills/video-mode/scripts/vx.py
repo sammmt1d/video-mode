@@ -139,7 +139,7 @@ def scan(job):
     every = max(1, round(rate(v.get("fps")) / 10)); cs = (320, max(16, round(320 * H / W))) if W >= H else (max(16, round(320 * W / H)), 320); fine = max(1, round(rate(v.get("fps")) / 30)); views, cam, crew = [], [], ThreadPoolExecutor(1)
     shift = lambda im, x, y: cv2.warpAffine(im, np.float32([[1, 0, x], [0, 1, y]]), (W, H), borderMode=cv2.BORDER_REPLICATE)
     small = (160, max(16, round(160 * H / W))) if W >= H else (max(16, round(160 * W / H)), 160)
-    win = cv2.createHanningWindow(small, cv2.CV_32F); k = W / small[0]; slit = Slits(W, H); lines = []
+    win = cv2.createHanningWindow(small, cv2.CV_32F); k = W / small[0]; film = []
     with open(job.p("decode_errors.log"), "w") as errf:
         pr = subprocess.Popen([str(c) for c in cmd], stdout=subprocess.PIPE, stderr=errf)
         while len(buf := pr.stdout.read(size)) == size:
@@ -161,7 +161,7 @@ def scan(job):
             prev2 = prev; prev = (im, g)
             t = len(maps) - 1
             if t % fine == 0:
-                lines.append((t, *slit.cut(im)))
+                film.append((t, cv2.imencode(".jpg", im, [cv2.IMWRITE_JPEG_QUALITY, 82])[1]))         # kept small in memory, for the motion trace
                 views.append((t, cv2.resize(cv2.cvtColor(im, cv2.COLOR_RGB2GRAY), cs, interpolation=cv2.INTER_AREA)))
                 if len(views) > 1 and t - views[0][0] >= every: cam.append(crew.submit(camera_steps, views)); views = views[-1:]
         if len(views) > 1: cam.append(crew.submit(camera_steps, views))
@@ -173,21 +173,7 @@ def scan(job):
         elif not line.startswith("#"): c = [x.strip() for x in line.split(",")]; meta.append((int(c[2]) * tb, int(c[3]) * tb, c[5]))
     hashf.unlink()
     if len(meta) != len(maps): die(f"internal mismatch: {len(meta)} hashed frames but {len(maps)} compared")
-    return meta, np.stack(maps), np.stack(blinks), np.array(whole), np.array(moves), [q for f in cam for q in f.result()], (slit, lines)
-
-class Slits:
-    """Thin upright and level lines through the picture. The same line from every frame, side by side, is a motion trace."""
-    N, LANE = 24, 150
-    def __init__(self, W, H, lane=None):
-        self.lane = lane or self.LANE; big = max(W, H); self.nx, self.ny = max(3, round(self.N * W / big)), max(3, round(self.N * H / big)); half = max(1, big // 120)
-        spread = lambda n, size: np.clip(np.concatenate([np.arange(-half, half + 1) + round((i + .5) * size / n) for i in range(n)]), 0, size - 1)
-        self.xi, self.yi = spread(self.nx, W), spread(self.ny, H)
-    def cut(self, im):
-        return cv2.resize(im[:, self.xi], (self.nx, self.lane), interpolation=cv2.INTER_AREA), cv2.resize(im[self.yi], (self.lane, self.ny), interpolation=cv2.INTER_AREA)
-    def best(self, m):
-        """Where the most movement is, from a map of it: (upright line, level line)."""
-        m = np.clip(m - np.median(m), 0, None); c, r = m.sum(0), m.sum(1); wide = lambda v, n: cv2.resize(cv2.blur(v[None].astype(np.float32), (3, 1)), (n, 1), interpolation=cv2.INTER_AREA)[0]
-        return int(wide(c, self.nx).argmax()), int(wide(r, self.ny).argmax())
+    return meta, np.stack(maps), np.stack(blinks), np.array(whole), np.array(moves), [q for f in cam for q in f.result()], film
 
 def own_movement(maps, cuts, times, end):
     """Per shot: how strongly something moves by itself, and where. Not exact enough to be stated as a fact (depth looks like movement when the
@@ -203,20 +189,47 @@ def own_movement(maps, cuts, times, end):
         out.append((round(p, 3), round(q, 3), round(float((share * hot).sum()) / hot.size * 100, 2), [round(float(v), 3) for v in (x0, y0, x1 - x0, y1 - y0)]))
     return out
 
-def trace_lines(slit, lines, maps, cuts, times):
-    """For each shot, or 12 s of a long one, the two lines that cross the most movement of their own (the camera's is taken out of `maps`)."""
-    edges = sorted({0, len(maps), *(int(n) for n in np.flatnonzero(cuts))}); parts = []
+LANES, LANE = 4, 120
+
+def movers(m):
+    """What moves, from maps of change [time, rows, columns] (the camera's movement removed): the row and the column that cross the most movement,
+    and up to two small spots that keep moving, which a large body passing by would hide: [(rows and columns mask, peak row, peak column)]."""
+    whole = np.clip(m.astype(np.float32) - 10, 0, 60).mean(0); k = max(1, len(m) // 150); m = np.clip(np.stack([m[i:i + k].max(0) for i in range(0, len(m), k)]).astype(np.float32) - 10, 0, 60); whole = np.clip(whole - np.median(whole), 0, None); wide = lambda v: int(cv2.blur(v[None], (3, 1))[0].argmax()); main = wide(whole.sum(1)), wide(whole.sum(0))
+    m = np.clip(m - np.median(m, axis=(1, 2), keepdims=True), 0, None); power, steady = m.mean(0), (m > 4).mean(0); z = m - m.mean(0); norm = np.sqrt((z ** 2).sum(0)) + 1e-6; left = np.ones(power.shape, bool); score0 = cv2.blur((np.sqrt(power) * steady ** 1.5).astype(np.float32), (3, 3)); small = []
+    for _ in range(4):
+        score = score0 * left; r, c = np.unravel_index(int(score.argmax()), score.shape)
+        if len(small) == 2 or score[r, c] < .05 or steady[r, c] < .15: break
+        me = z[:, max(0, r - 1):r + 2, max(0, c - 1):c + 2].mean((1, 2)); like = (z * me[:, None, None]).sum(0) / (norm * (np.sqrt((me ** 2).sum()) + 1e-6)); on = ((score > .22 * score[r, c]) & (like > .3)).astype(np.uint8); on[r, c] = 1
+        lab = cv2.connectedComponents(cv2.dilate(on, np.ones((3, 3), np.uint8)))[1]; g = (lab == lab[r, c]) & (on > 0); left &= ~(cv2.dilate(g.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0)
+        if g.any(1).sum() < .34 * g.shape[0] and g.any(0).sum() < .34 * g.shape[1]: small.append((g, r, c))
+    return main, small
+
+def trace_lanes(film, maps, cuts, times, only=None):
+    """For each shot, or 12 s of a long one: thin lines through what moves, enlarged to the size of the movement, from every frame."""
+    edges = sorted({0, len(maps), *(int(n) for n in np.flatnonzero(cuts))}); gh, gw = maps.shape[1:]; parts = []; T = [n for n, _ in film]; strips = [np.zeros((len(film), LANE, 3), np.uint8) for _ in range(LANES)]
     for a, b in zip(edges, edges[1:]):
-        k = max(1, math.ceil((times[b - 1] - times[a]) / 12)); e = [a + round(i * (b - a) / k) for i in range(k + 1)]; got = []
+        k = max(1, math.ceil((times[b - 1] - times[a]) / 12)); e = [a + round(i * (b - a) / k) for i in range(k + 1)]
         for p, q in zip(e, e[1:]):
-            if q <= p: continue
-            x, y = slit.best(np.clip(maps[p:q].astype(np.float32) - 10, 0, 60).mean(0))
-            if got and abs(got[-1][2] - x) < 2 and abs(got[-1][3] - y) < 2: got[-1] = (got[-1][0], q, *got[-1][2:])
-            else: got.append((p, q, x, y))
-        parts += got
-    t = np.array([n for n, *_ in lines]); where = np.searchsorted([q for _, q, _, _ in parts], t, side="right")
-    up = np.stack([c[:, parts[w][2]] for (_, c, _), w in zip(lines, where)]); level = np.stack([r[parts[w][3]] for (_, _, r), w in zip(lines, where)])
-    return dict(t=times[t], up=up, level=level, parts=np.array([(times[p], (x + .5) / slit.nx, (y + .5) / slit.ny) for p, q, x, y in parts]))
+            i, j = np.searchsorted(T, p), np.searchsorted(T, q)
+            if j - i < 1: continue
+            F = [cv2.imdecode(f, cv2.IMREAD_COLOR) for _, f in film[i:j]]; H, W = F[0].shape[:2]; (row, col), G = (only, []) if only else movers(maps[p + 1:q]) if q - p > 2 else ((gh // 2, gw // 2), []); full = (0.0, 1.0)
+            lanes = [(0, "upright", full, full, .5, (col + .5) / gw), (1, "level", full, full, (row + .5) / gh, .5)]          # two lines right across the picture ...
+            for n, (g, r, c) in enumerate(G, 2):                                                                            # ... and the small busy spots enlarged
+                rr, cc = np.flatnonzero(g.any(1)), np.flatnonzero(g.any(0)); y0, y1, x0, x1 = rr[0] / gh, (rr[-1] + 1) / gh, cc[0] / gw, (cc[-1] + 1) / gw
+                def span(u, v, least): w = min(1, max((v - u) * 1.35, least)); m = min(max((u + v) / 2, w / 2), 1 - w / 2); return m - w / 2, m + w / 2
+                ys, xs = span(y0, y1, .16), span(x0, x1, .16); py, px = (r + .5) / gh, (c + .5) / gw
+                # along which direction does it move? brightness change that goes with the slope across, or with the slope up and down
+                Y0, Y1, X0, X1 = int(ys[0] * H), max(int(ys[1] * H), int(ys[0] * H) + 8), int(xs[0] * W), max(int(xs[1] * W), int(xs[0] * W) + 8); C = [cv2.GaussianBlur(cv2.cvtColor(f[Y0:Y1, X0:X1], cv2.COLOR_RGB2GRAY), (5, 5), 0).astype(np.float32) for f in F[::max(1, len(F) // 60)]]; ex = ey = 0.0
+                for u, v in zip(C, C[1:]): dt = v - u; gx, gy = cv2.Sobel(v, cv2.CV_32F, 1, 0), cv2.Sobel(v, cv2.CV_32F, 0, 1); ex += float(np.abs((dt * gx).sum()) / ((gx ** 2).sum() + 1)); ey += float(np.abs((dt * gy).sum()) / ((gy ** 2).sum() + 1))
+                lanes.append((n, "level" if ex > ey else "upright", ys, xs, py, px))
+            for l, (n, way, ys, xs, py, px) in enumerate(lanes):
+                h = max(1, max(W, H) // 200)
+                for f, im in enumerate(F):
+                    if way == "level": y = int(py * H); v = im[max(0, y - h):y + h + 1, int(xs[0] * W):max(int(xs[1] * W), int(xs[0] * W) + 4)].mean(0)[None]
+                    else: x = int(px * W); v = im[int(ys[0] * H):max(int(ys[1] * H), int(ys[0] * H) + 4), max(0, x - h):x + h + 1].mean(1)[None]
+                    strips[l][i + f] = cv2.resize(v.astype(np.float32), (LANE, 1), interpolation=cv2.INTER_AREA if v.shape[1] > LANE else cv2.INTER_LINEAR)[0]
+            mid = F[len(F) // 2]; thumb = cv2.resize(mid, (round(62 * W / H), 62), interpolation=cv2.INTER_AREA); parts.append((float(times[p]), [(n, way, *(round(float(v), 3) for v in (*ys, *xs, py, px))) for n, way, ys, xs, py, px in lanes], thumb))
+    return dict(t=times[T], strips=np.stack(strips), parts=np.array([p for p, *_ in parts]), lanes=np.array(json.dumps([l for _, l, _ in parts])), **{f"thumb{i}": t for i, (*_, t) in enumerate(parts)})
 
 def camera_steps(views):
     """One reading over the whole step; when that is unclear (fast, shaky, or much else is moving), frame by frame."""
@@ -386,9 +399,9 @@ def pick_closeups(ev, room, whole):
 
 def stage_frames(job, a):
     if not job.video: return
-    t0 = time.time(); meta, maps, blinks, whole, moves, cam, (slit, lines) = scan(job); T = len(meta); times = np.array([m[0] for m in meta])
+    t0 = time.time(); meta, maps, blinks, whole, moves, cam, film = scan(job); T = len(meta); times = np.array([m[0] for m in meta])
     end = meta[-1][0] + (meta[-1][1] or (times[-1] - times[0]) / max(1, T - 1)); fps = (T - 1) / max(1e-6, times[-1] - times[0]) if T > 1 else 30
-    cuts = find_cuts(whole, fps); np.savez(job.p("trace.npz"), **trace_lines(slit, lines, maps, cuts, times)); ev = find_events(maps, blinks, cuts, whole, fps); gh, gw = maps.shape[1:]
+    cuts = find_cuts(whole, fps); np.savez(job.p("trace.npz"), **trace_lanes(film, maps, cuts, times)); ev = find_events(maps, blinks, cuts, whole, fps); gh, gw = maps.shape[1:]
     want = look_budget(end); picks, read = choose_frames(whole, times, cuts, want); rank_events(ev, cuts, fps, T, (gw, gh))
     for e in ev: e["time"] = round(float(times[e["a"]]), 4); e["gone"] = round(float(times[e["off"]]), 4) if e.get("off", T) < T else None
     real = sorted(ev, key=lambda e: -e["rank"])[:4 * want]; keep = sorted(set(picks) | set(read) | {n for e in real for n in (*e["show"], e["a"])})
@@ -458,32 +471,40 @@ def draw_sheet(items, cols, w, h, path, bar=22):
 
 VOICES = [(120, 190, 255), (255, 170, 90), (140, 230, 140), (240, 140, 220), (240, 230, 110), (190, 170, 255)]
 
-def draw_trace(job, T, start, end, path, rows=4, dense=100, lane=None):
-    """One picture of the whole stretch with time running to the right and nothing left out: the same two thin lines of every frame side by side
-    (upright: height stays height; level: the picture's left edge at the top), then loudness, then who speaks."""
-    t, up, level, parts = T["t"], T["up"], T["level"], T["parts"]; dur = max(.05, end - start); W = 1900; lane = lane or up.shape[1]; step = float(np.median(np.diff(t))) if len(t) > 1 else dur
-    rows = min(rows, max(1, math.ceil(dur * dense / W))); pps = min(rows * W / dur, 8 / step); span = W / pps; snd = bool(job.info["audio"]); h = 18 + 2 * (lane + 3) + (56 if snd else 6); f = font(13)
-    im = Image.new("RGB", (min(W, math.ceil(dur * pps)) + 8, rows * h + 4), (24, 24, 24)); d = ImageDraw.Draw(im); a = job.info["audio"]; loud = None
+WHO = [(255, 90, 90), (90, 210, 255), (255, 215, 70), (120, 255, 120)]
+
+def draw_trace(job, T, start, end, path, rows=3, dense=100, tall=1):
+    """One picture of the whole stretch with time running to the right and nothing left out: an upright and a level line across the picture, where most
+    moves, the same line of every frame side by side; enlarged lines through small spots that keep moving (A, B); then loudness, then who speaks."""
+    t, S, parts, lanes = T["t"], T["strips"], T["parts"], json.loads(str(T["lanes"])); dur = max(.05, end - start); W, lane = 1900, LANE * tall; rows = min(rows, max(1, math.ceil(dur * dense / W))); step = float(np.median(np.diff(t))) if len(t) > 1 else dur; used = max(len(l) for l in lanes); lane = min(lane, (1500 // rows if rows > 2 else 620) // used * 9 // 10)
+    pps = min(rows * W / dur, 8 / step); span = W / pps; snd = bool(job.info["audio"]); top = 18 + 66; h = top + used * (lane + 3) + (56 if snd else 6); f, small = font(13), font(11)
+    im = Image.new("RGB", (max(260, min(W, math.ceil(dur * pps)) + 8), rows * h + 4), (24, 24, 24)); d = ImageDraw.Draw(im); a = job.info["audio"]; loud = None
     if a:
         x = load_pcm(job, a[0], start, end, 1)[0][:, 0]; n = SR // 100; x = x[:len(x) // n * n].reshape(-1, n)
         if len(x): loud = np.clip((20 * np.log10(np.sqrt((x ** 2).mean(1)) + 1e-6) + 60) / 55, 0, 1)
-    talk = [(S["start"], S["end"], S["speaker"] or "") for A in (jload(job.p("audio.json")) or [])[:1] for S in A["speech"] if not S["unlikely"]]; names = sorted({s for *_, s in talk}); tick = next(k for k in (.1, .2, .5, 1, 2, 5, 10) if k * pps >= 60)
+    talk = [(q["start"], q["end"], q["speaker"] or "") for A in (jload(job.p("audio.json")) or [])[:1] for q in A["speech"] if not q["unlikely"]]; names = sorted({w for *_, w in talk}); tick = next(k for k in (.1, .2, .5, 1, 2, 5, 10) if k * pps >= 60)
     for r in range(rows):
         s, y0 = start + r * span, 4 + r * h; e = min(end, s + span); w = round((e - s) * pps)
         if w < 1: break
-        at = np.clip(np.searchsorted(t, s + (np.arange(w) + .5) / pps, side="right") - 1, 0, len(t) - 1)
-        for k, V in enumerate((up, level)): im.paste(Image.fromarray(V[at].transpose(1, 0, 2)).resize((w, lane), Image.BILINEAR), (4, y0 + 18 + k * (lane + 3)))
-        base = y0 + 18 + 2 * (lane + 3)
+        at = np.clip(np.searchsorted(t, s + (np.arange(w) + .5) / pps, side="right") - 1, 0, len(t) - 1); base = y0 + top + used * (lane + 3)
+        for k in range(used): im.paste(Image.fromarray(S[k][at].transpose(1, 0, 2)).resize((w, lane), Image.BILINEAR), (4, y0 + top + k * (lane + 3)))
         if loud is not None:
             for i in range(w):
                 z = loud[int((s - start + i / pps) * 100):max(int((s - start + i / pps) * 100) + 1, int((s - start + (i + 1) / pps) * 100))]
                 if len(z): v = round(32 * float(z.max())); d.line((4 + i, base + 32 - v, 4 + i, base + 32), fill=(110, 200, 130))
         for p, q, who in talk:
-            if q > s and p < e: c = VOICES[names.index(who) % len(VOICES)]; x0 = 4 + max(0, (p - s) * pps); d.rectangle((x0, base + 36, 4 + min(w, (q - s) * pps), base + 46), fill=c); d.text((x0 + 2, base + 34), who, fill=(0, 0, 0), font=font(11))
+            if q > s and p < e: c = VOICES[names.index(who) % len(VOICES)]; x0 = 4 + max(0, (p - s) * pps); d.rectangle((x0, base + 36, 4 + min(w, (q - s) * pps), base + 46), fill=c); d.text((x0 + 2, base + 34), who, fill=(0, 0, 0), font=small)
         for k in range(math.ceil(s / tick - 1e-6), int(e / tick + 1e-6) + 1):
             x = 4 + round((k * tick - s) * pps); d.line((x, y0 + 13, x, y0 + 18), fill=(255, 205, 80)); snd and d.line((x, base, x, base + 32), fill=(90, 90, 90)); d.text((x + 3, y0 + 1), ts(k * tick)[:-2 if tick < 1 else -4], fill=(255, 205, 80), font=f)
-        for i, (p, x, y) in enumerate(parts):
-            if s <= p < e and p > start: d.line((4 + (p - s) * pps, y0 + 18, 4 + (p - s) * pps, base - 3), fill=(255, 60, 60), width=1)
+        ends = [*parts[1:], end]
+        for i, p in enumerate(parts):                   # what each lane is, wherever a new one begins (and at the start of a row)
+            if ends[i] <= s or p >= e: continue
+            x0 = 4 + max(0, (p - s) * pps); x1 = 4 + min(w, (ends[i] - s) * pps); th = Image.fromarray(T[f"thumb{i}"]); g = ImageDraw.Draw(th); tw, hh = th.size
+            if p > s: d.line((x0, y0 + 18, x0, base - 3), fill=(255, 60, 60), width=1)
+            for l, (n, way, Y0, Y1, X0, X1, py, px) in enumerate(lanes[i]):
+                g.line((X0 * tw, py * hh, X1 * tw, py * hh) if way == "level" else (px * tw, Y0 * hh, px * tw, Y1 * hh), fill=WHO[n], width=2)
+                if x1 - x0 > 26: d.rectangle((x0 + 1, y0 + top + l * (lane + 3), x0 + (24 if x1 - x0 < 90 else 74), y0 + top + 13 + l * (lane + 3)), fill=(0, 0, 0)); d.text((x0 + 3, y0 + top + l * (lane + 3)), ("up", "across", "A", "B")[n] + ((" x" + str(round(1 / max(.05, (Y1 - Y0) if way == "upright" else (X1 - X0)), 1)) + (" across" if way == "level" else " up")) if n > 1 and x1 - x0 >= 90 else ""), fill=WHO[n], font=small)
+            if x1 - x0 > tw * .6: im.paste(th.crop((0, 0, min(tw, int(x1 - x0) - 2), hh)), (int(x0) + 1, y0 + 19))
     im.save(path, quality=88); return round(pps)
 
 def frame_at(job, n): return Image.open(job.p("keep", f"f{n:07d}.jpg")).convert("RGB")
@@ -1579,15 +1600,15 @@ def cmd_trace(a):
     """Motion trace of a stretch, every frame, optionally of one part of the picture or through a chosen point."""
     job = Job(a.dir); fr = job.frames(); d = job.p("zoom"); d.mkdir(exist_ok=True); s, e = parse_t(a.start), parse_t(a.end); ns = [f["n"] for f in fr if s - 1e-4 <= f["t"] <= e + 1e-4]
     if len(ns) < 3: die("fewer than 3 frames in that range")
-    v = job.video; c = [float(x) for x in a.crop.split(",")] if a.crop else [0, 0, 1, 1]; w, h = c[2] * v["width"], c[3] * v["height"]; k = min(1.0, 640 / max(w, h)); W, H = max(16, round(w * k)), max(16, round(h * k))
+    v = job.video; c = [float(x) for x in a.crop.split(",")] if a.crop else [0, 0, 1, 1]; w, h = c[2] * v["width"], c[3] * v["height"]; k = min(3.0, 640 / max(w, h)); W, H = (max(4 * BLOCK, round(z * k / BLOCK) * BLOCK) for z in (w, h))
     vf = f"select='between(n,{ns[0]},{ns[-1]})'," + (f"{job.vf_display()}," if job.vf_display() else "") + f"crop={max(2, round(w))}:{max(2, round(h))}:{round(c[0] * v['width'])}:{round(c[1] * v['height'])}:exact=1,scale={W}:{H}:flags=area"
-    raw = run_bytes(["ffmpeg", "-nostdin", "-v", "error", "-i", job.src, "-map", f"0:{v['index']}", "-vf", vf, *passthrough(), "-frames:v", len(ns), "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"])
-    F = np.frombuffer(raw, np.uint8); F = F[:len(F) // (W * H * 3) * W * H * 3].reshape(-1, H, W, 3); sl = Slits(W, H, 300); L = [(i, *sl.cut(im)) for i, im in enumerate(F)]; t = np.array([fr[n]["t"] for n in ns[:len(F)]])
-    m = np.mean([cv2.resize(np.clip(cv2.absdiff(p, q).max(2).astype(np.float32) - 10, 0, 60), (sl.nx, sl.ny), interpolation=cv2.INTER_AREA) for p, q in zip(F, F[1:])], axis=0); x, y = sl.best(m)
-    if a.at: x, y = (min(n - 1, max(0, int(float(q) * n))) for q, n in zip(a.at.split(","), (sl.nx, sl.ny)))
+    F = np.frombuffer(run_bytes(["ffmpeg", "-nostdin", "-v", "error", "-i", job.src, "-map", f"0:{v['index']}", "-vf", vf, *passthrough(), "-frames:v", len(ns), "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"]), np.uint8); F = F[:len(F) // (W * H * 3) * W * H * 3].reshape(-1, H, W, 3)
+    m = np.stack([np.zeros((H // BLOCK, W // BLOCK), np.uint8)] + [block_max(cv2.absdiff(p, q)) for p, q in zip(F, F[1:])]); t = np.array([fr[n]["t"] for n in ns[:len(F)]]); cut = np.array([fr[n]["cut"] for n in ns[:len(F)]]); cut[0] = False
+    if a.at:                                            # both lines through one chosen point
+        x, y = (min(.999, max(0, float(q))) for q in a.at.split(",")); T = trace_lanes([(i, cv2.imencode(".jpg", im)[1]) for i, im in enumerate(F)], m, cut, t, (int(y * m.shape[1]), int(x * m.shape[2])))
+    else: T = trace_lanes([(i, cv2.imencode(".jpg", im, [cv2.IMWRITE_JPEG_QUALITY, 92])[1]) for i, im in enumerate(F)], m, cut, t)
     o = d / f"trace_{ns[0]:07d}-{ns[-1]:07d}{'_' + a.crop.replace(',', '-') if a.crop else ''}{'_at' + a.at.replace(',', '-') if a.at else ''}.jpg"
-    draw_trace(job, dict(t=t, up=np.stack([q[1][:, x] for q in L]), level=np.stack([q[2][y] for q in L]), parts=[]), s, min(e, t[-1] + .04), o, rows=2, dense=240)
-    print(o.resolve()); print(f"{len(F)} frames, none skipped; upright line at x={(x + .5) / sl.nx:.2f}, level line at y={(y + .5) / sl.ny:.2f}" + (" of the crop" if a.crop else ""))
+    draw_trace(job, T, s, min(e, t[-1] + .04), o, rows=2, dense=240, tall=2); print(o.resolve()); print(f"{len(F)} frames, none skipped")
 
 def cmd_listen(a):
     job = Job(a.dir); s, e = parse_t(a.start), parse_t(a.end); idx = job.info["audio"][a.track - 1]

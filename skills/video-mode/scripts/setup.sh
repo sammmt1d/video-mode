@@ -23,6 +23,8 @@ python_() {
   $pip numpy pillow opencv-python-headless onnxruntime rapidocr sherpa-onnx yt-dlp || { say "ERROR: Python packages failed to install"; touch "$H/.failed"; return; }
   # optional: reads text about twice as fast on Intel/AMD; everything works without it
   $pip openvino==2026.5.1 2>/dev/null || $pip openvino 2>/dev/null || true
+  # it brings a package that reports usage to Google Analytics; the reader works the same without it
+  "$H/venv/bin/python" -m pip uninstall -q -y openvino-telemetry 2>/dev/null || true
 }
 sum() { (sha256sum "$1" 2>/dev/null || shasum -a 256 "$1") | cut -d' ' -f1; }
 get() { # sha256, place under models/, then one or more sources
