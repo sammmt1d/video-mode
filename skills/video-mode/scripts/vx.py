@@ -623,6 +623,65 @@ def to_mono(x):
 SHARE = 1.0
 def threads(): return max(1, round((os.cpu_count() or 1) * SHARE))
 
+def mel_bank(n=128, coarse=False):
+    """Slaney mel filters for 512-point spectra of 16 kHz sound; `coarse` rounds them the way one of the models was trained."""
+    lo, step = 15.0, math.log(6.4) / 27; hz = lambda m: np.where(m < lo, m * 200 / 3, 1000 * np.exp((m - lo) * step)); p = hz(np.linspace(0, lo + math.log(8) / step, n + 2)); f, d = np.arange(257) * SR / 512, np.diff(p)
+    b = np.maximum(0, np.minimum((f - p[:-2, None]) / d[:-1, None], (p[2:, None] - f) / d[1:, None])) * (2 / (p[2:] - p[:-2]))[:, None]; return bf16(b) if coarse else b
+
+def bf16(x): b = np.asarray(x, np.float32).view(np.uint32); return ((b + 0x7FFF + ((b >> 16) & 1)) & 0xFFFF0000).astype(np.uint32).view(np.float32)
+
+def log_mel(x, coarse=False):
+    """[10 ms, 128 bands]"""
+    w = np.zeros(512); h = .5 - .5 * np.cos(2 * np.pi * np.arange(400) / 399); w[56:456] = bf16(h) if coarse else h; y = np.pad(np.append(x[:1], x[1:] - .97 * x[:-1]), 256); B_, out = mel_bank(coarse=coarse).T, []; V = np.lib.stride_tricks.sliding_window_view(y, 512)[::160]
+    for i in range(0, len(V), 2000): out.append(np.log(np.abs(np.fft.rfft(V[i:i + 2000] * w, axis=1)) ** 2 @ B_ + 2.0 ** -24))
+    return np.concatenate(out).astype(np.float32)
+
+class Reader:
+    """A second speech engine of a different kind (Cohere Transcribe 2 nano). It gets more words right than the first but gives no times."""
+    DIR = "cohere-transcribe-2.0-nano-int8"
+    @classmethod
+    def there(c): return all((MODELS / c.DIR / n).exists() for n in ("cohere-encoder.int8.onnx", "cohere-decoder.int8.onnx", "tokens.txt"))
+    def __init__(self):
+        import onnxruntime as ort
+        o = ort.SessionOptions(); o.intra_op_num_threads = threads(); o.log_severity_level = 3; d = MODELS / self.DIR; self.enc, self.dec = (ort.InferenceSession(str(d / f"cohere-{n}.int8.onnx"), o) for n in ("encoder", "decoder"))
+        self.tok = {int(i): t for t, i in (l.rsplit(" ", 1) for l in (d / "tokens.txt").read_text(encoding="utf-8").split("\n") if l)}; ids = {t: i for i, t in self.tok.items()}
+        self.start = [ids[t] for t in ("\u2581", "<|startofcontext|>", "<|startoftranscript|>", "<|pnc|>", "<|verbatim|>", "<|en|>")]; self.shape = tuple(v if isinstance(v, int) else 1 for v in self.dec.get_inputs()[1].shape)
+    def __call__(self, x):
+        """[(word, log-probability of its weakest part)]"""
+        F = log_mel(x); m = ((F - F.mean(0)) / (F.std(0, ddof=1) + 1e-5)).T[None]; ck, cv = self.enc.run(None, {"mel": m}); k = v = np.zeros(self.shape, np.float32); t, at, out = self.start, 0, []
+        for _ in range(max(32, int(m.shape[2] / 100 * 12))):
+            z, k, v = self.dec.run(None, dict(tokens=np.array([t]), in_n_layer_self_k_cache=k, in_n_layer_self_v_cache=v, n_layer_cross_k=ck, n_layer_cross_v=cv, offset=np.array(at))); at += len(t); z = z[0, -1]; i = int(z.argmax())
+            if i == 3: break
+            z = z - z.max(); out.append((i, -float(np.log(np.exp(z).sum())))); t = [i]
+            if len(out) > 24 and [a for a, _ in out[-8:]] == [a for a, _ in out[-16:-8]] == [a for a, _ in out[-24:-16]]: return []       # stuck in a loop
+        words = []
+        for i, q in out:
+            c = self.tok[i]
+            if c.startswith("<|"): continue
+            c = bytes([int(c[3:5], 16)]) if re.fullmatch(r"<0x[0-9A-F]{2}>", c) else c.replace("\u2581", " ").encode()
+            if c.startswith(b" ") or not words: words.append([c.strip(), q])
+            else: words[-1] = [words[-1][0] + c, min(words[-1][1], q)]
+        return [(w.decode("utf-8", "replace"), q) for w, q in words if w]
+
+def second_opinion(R, x, W, s, e, voiced=lambda t: True):
+    """The words between s and e as the second engine reads them, with the times of the first. Where they differ, the word that lost is kept
+    as the alternative (last item): [word, start, end, confidence, doubtful, alternative]."""
+    H = R(np.concatenate([x[int(s * SR):int(e * SR)], np.zeros(SR // 4, np.float32)])); out = []; A = [bare(w[0]) for w in W]
+    if not H: return [[*w[:5], None] for w in W]
+    for op, a, b, c, d in difflib.SequenceMatcher(None, A, [bare(w) for w, _ in H], autojunk=False).get_opcodes():
+        X, Y = W[a:b], H[c:d]
+        if op == "equal": out += [[h, *w[1:3], max(w[3], q), False, None] for w, (h, q) in zip(X, Y)]; continue
+        if op == "delete": out += [[*w[:4], w[3] < -.03, None] for w in X if w[3] > -.1]; continue        # only the first engine heard it
+        p, q = (X[0][1], X[-1][2]) if X else (W[a - 1][2] if a else s, W[a][1] if a < len(W) else e); q = max(q, p + .05)
+        if not X:                                       # only the second one: there must be a voice, and time enough to say it
+            t = [v for v in np.arange(p, q, .1) if voiced(v)]
+            if min(z for _, z in Y) < -1.2 and len(Y) > 1 or a and a < len(W) and q - p < .04 * len(Y) or len(t) * .1 < .06 * len(Y): continue
+            p, q = (t[0], min(q, t[-1] + .1)); q = min(q, p + .45 * len(Y))
+        n = [len(w) + 1 for w, _ in Y]; at = p + (q - p) * np.cumsum([0] + n) / sum(n); alt = " ".join(w[0] for w in X)
+        same = bare(alt.replace(" ", "")) == bare("".join(w for w, _ in Y)) if X else False
+        out += [[w, float(at[i]), float(at[i + 1]), z, not same and z < -.7, alt if i == 0 and X and not same else None] for i, (w, z) in enumerate(Y)]
+    return out
+
 class Listener:
     """English speech engine. Any single pass can silently skip a sentence depending on where the sound is cut, so everything is
     heard twice with different cuts, disagreements are heard a third time, and voices without words are heard again."""
@@ -630,7 +689,7 @@ class Listener:
         import sherpa_onnx as so
         d = MODELS / "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8"; f = lambda n: str(d / n)
         self.rec = so.OfflineRecognizer.from_transducer(f("encoder.int8.onnx"), f("decoder.int8.onnx"), f("joiner.int8.onnx"), f("tokens.txt"), num_threads=threads(), model_type="nemo_transducer")
-        self.sep = None; self.seconds = 0.0
+        self.sep = None; self.seconds = 0.0; self.reader = Reader() if Reader.there() else None
 
     def words(self, x, s, e):
         """[word, start, end, confidence] heard between s and e seconds. Confidence is the weakest log-probability in the word."""
@@ -705,9 +764,10 @@ def voice_at(who, s, e, prefer=None):
 
 def apart(L, x, s, e, who):
     """Words of two people talking at once, each voice transcribed on its own."""
-    V = L.split(x, s, e); level_ = lambda v: float(np.percentile(np.sqrt(np.convolve(v ** 2, np.ones(1600, np.float32) / 1600, "same")[::800]), 90)); top = [level_(v) for v in V]; loud = lambda v, a, b: float(np.sqrt(np.mean(v[int(a * SR):max(int(b * SR), int(a * SR) + 800)] ** 2) + 1e-12)); S = []
+    R = L.reader; V = L.split(x, s, e); level_ = lambda v: float(np.percentile(np.sqrt(np.convolve(v ** 2, np.ones(1600, np.float32) / 1600, "same")[::800]), 90)); top = [level_(v) for v in V]; loud = lambda v, a, b: float(np.sqrt(np.mean(v[int(a * SR):max(int(b * SR), int(a * SR) + 800)] ** 2) + 1e-12)); S = []
     for k, v in enumerate(V):
         z = [w for p, q in quiet_cuts(v, 7) for w in L.words(v, p, q)]; ph = []
+        if R and z: z = [[*w[:4], w[5]] for w in second_opinion(R, v, [[*w[:4], False] for w in z], 0, len(v) / SR, lambda t: loud(v, t, t + .1) > .3 * top[k] and loud(v, t, t + .1) > loud(V[1 - k], t, t + .1))]
         for w in z:
             if w[3] < -1.5 or loud(v, w[1], w[2] + .15) < (.03 if w[3] > -.3 else .1) * loud(V[1 - k], w[1], w[2] + .15): continue
             if ph and w[1] - ph[-1][-1][2] < .4: ph[-1].append(w)
@@ -721,7 +781,7 @@ def apart(L, x, s, e, who):
     faint = {id(g) for k in (0, 1) for g in S[k] if loud(V[k], g[0][1], g[-1][2]) < .28 * top[1 - k] and sum(w[3] for w in g) / len(g) < -.2}
     for g in sorted(S[0] + S[1], key=lambda g: -len(g)):     # name each phrase; two phrases at the same moment cannot be the same person
         h = {k: v for k, v in share(g).items() if v > 0}; busy = {sp for a, b, sp in given if min(b, g[-1][2]) - max(a, g[0][1]) > .3}; h = {k: v for k, v in h.items() if k not in busy} or h
-        sp = max(h, key=h.get) if h else None; given.append((g[0][1], g[-1][2], sp)); out += [[w[0], w[1] + s, w[2] + s, w[3], w[3] < -.6, sp, id(g) in faint] for w in g]
+        sp = max(h, key=h.get) if h else None; given.append((g[0][1], g[-1][2], sp)); out += [[w[0], w[1] + s, w[2] + s, w[3], w[3] < -.6, sp, id(g) in faint, *w[4:5]] for w in g]
     return sorted(out, key=lambda w: w[1])
 
 TWICE = False
@@ -765,7 +825,18 @@ def transcribe(L, x, regions, who):
             if sum(w[2] - w[1] for w in got) > .45 * (e - s): break
         ok = len(got) >= 3 or any(w[3] > -.1 for w in got); W += [[*w, w[3] < -.35] for w in got] if ok else []
     W.sort(key=lambda w: w[1]); last = None
-    for w in W: last = voice_at(who, w[1], w[2], last); w += [last, False]
+    if L.reader:                                        # the second engine reads every stretch of speech, in pieces of up to 24 s cut at pauses
+        P = []
+        for s, e in sorted([(max(0, s - .3), min(dur, e + .3)) for s, e in regions] + [(max(0, w[1] - .3), min(dur, w[2] + .3)) for w in W]):
+            if P and s - P[-1][1] < 1.2 and max(e, P[-1][1]) - P[-1][0] <= 24: P[-1][1] = max(e, P[-1][1])
+            elif not P or e > P[-1][1]: P.append([max(s, P[-1][1]) if P else s, e])
+        P = [(s + a, s + b) for s, e in P for a, b in (quiet_cuts(x[int(s * SR):int(e * SR)], 18) if e - s > 24 else [(0, e - s)])]; got = []; mid_ = lambda w: (w[1] + w[2]) / 2
+        for k, (s, e) in enumerate(P):
+            if e - s < .15: continue
+            got += second_opinion(L.reader, x, [w[:5] for w in W if s <= mid_(w) < e], s, e, lambda t: any(a - .1 <= t <= b + .1 for a, b in regions))
+        W = sorted(got + [[*w[:5], None] for w in W if not any(s <= mid_(w) < e for s, e in P)], key=lambda w: w[1])
+    W = [(w + [None])[:6] for w in W]
+    for w in W: alt = w.pop(); last = voice_at(who, w[1], w[2], last); w += [last, False, alt]
     for s, e in win:
         def cut(lo, hi, edge):                          # change over at the longest pause near the edge of the stretch
             if edge: return hi if lo else lo
@@ -857,15 +928,71 @@ VOICE = {"Speech", "Male speech, man speaking", "Female speech, woman speaking",
 
 def voice_p(z): return max([p for n, p in z if n in VOICE] or [0.0])
 
-def diarize(x, hop=2, near_=.33):
-    """Who speaks when: [(start, end, S1...)]. Overlapping ten-second windows are split into voices, each voice gets a voiceprint,
-    and voiceprints that sound alike become one speaker. Two people talking at once both appear."""
-    import onnxruntime as ort, sherpa_onnx as so
+class Voices:
+    """NVIDIA Nemotron-3 Diarization (streaming Sortformer): how likely each of up to 8 people is speaking, every 10 ms."""
+    FILE = "nemotron-3-diarization.onnx"; N, CACHE, FIFO, CHUNK, RIGHT, MOVE = 8, 264, 40, 340, 40, 300
+    def __init__(self):
+        import onnxruntime as ort
+        o = ort.SessionOptions(); o.intra_op_num_threads = threads(); self.net = ort.InferenceSession(str(MODELS / self.FILE), o); self.quiet = np.array([float(v) for v in self.net.get_modelmeta().custom_metadata_map["learnable_sil_emb"].split(",")], np.float32)
+    def __call__(self, x):
+        F = log_mel(x, coarse=True); n = len(F); out = []; cache = fifo = np.zeros((0, 512), np.float32); known = None; whole = lambda v: np.array([v])
+        for a in range(0, n, self.CHUNK * 8):
+            lc = min(1, a // 8); f = F[a - lc * 8:min(a + (self.CHUNK + self.RIGHT) * 8, n)]; c, q = len(cache), len(fifo)
+            P, H, E = (v[0] for v in self.net.run(["preds_diar", "preds_hires", "chunk_pre_encode_embs"], dict(chunk=np.pad(f, ((0, -len(f) % 8), (0, 0)))[None], chunk_lengths=whole(len(f)), spkcache=cache[None], spkcache_lengths=whole(c), fifo=fifo[None], fifo_lengths=whole(q))))
+            k = min(self.CHUNK, math.ceil(len(f) / 8) - lc); s = c + q + lc; out.append(H[s * 8:(s + k) * 8]); fifo = np.concatenate([fifo, E[lc:lc + k]]); fp = np.concatenate([P[c:c + q], P[s:s + k]])
+            if len(fifo) > self.FIFO:                   # the oldest part moves into the memory of who sounds how
+                m = min(max(self.MOVE, k + q - self.FIFO), len(fifo)); cache = np.concatenate([cache, fifo[:m]]); known = None if known is None else np.concatenate([known, fp[:m]]); moved = fp[:m]; fifo, fp = fifo[m:], fp[m:]
+                if len(cache) > self.CACHE: cache, known = self.compress(cache, np.concatenate([P[:c], moved]) if known is None else known)
+        return np.concatenate(out)[:n]
+    def compress(self, E, P):
+        """Keep the most telling moments of every speaker (the published arrival-order speaker cache)."""
+        n, per = len(E), self.CACHE // self.N - 1; lp, lq = np.log(np.maximum(P, .25)), np.log(np.maximum(1 - P, .25)); S = lp - lq + lq.sum(1, keepdims=True) - math.log(.5)
+        S[(P <= .5) | ((S <= 0) & ((S > 0).sum(0) >= int(per * .5)))] = -np.inf; S[min(self.CACHE, n):] += .05
+        for share, up in ((.75, 2), (1.5, 1)):
+            top = np.argsort(-S, axis=0, kind="stable")[:int(per * share)]
+            for k in range(self.N): S[top[:, k], k] -= up * math.log(.5)
+        flat = np.concatenate([S, np.full((1, self.N), np.inf)]).T.ravel(); top = np.argsort(-flat, kind="stable")[:self.CACHE]; top = np.sort(np.where(np.isneginf(flat[top]), 10 ** 6, top)); t = top % (n + 1); off = (top == 10 ** 6) | (t >= n); t[off] = 0
+        E, P = E[t].copy(), P[t].copy(); E[off] = self.quiet; P[off] = 0; return E, P
+
+def muffled(x):
+    """Telephone-like sound: next to nothing above 4 kHz while somebody speaks."""
+    P = np.exp(log_mel(x)); loud = P.sum(1); P = P[loud > np.percentile(loud, 60)]; return bool(P[:, 103:].sum() < 1e-4 * P.sum()) if len(P) else False
+
+def diarize(x):
+    """Who speaks when: [(start, end, S1...)], numbered in order of appearance. Two people talking at once both appear."""
+    if not (MODELS / Voices.FILE).exists(): return by_voiceprint(x)
+    p = Voices()(x); T = []
+    for k in range(p.shape[1]):
+        e = np.flatnonzero(np.diff(np.pad((p[:, k] > .5).astype(np.int8), 1))); L = []
+        for a, b in zip(e[::2], e[1::2]):
+            if L and a - L[-1][1] <= 30: L[-1][1] = b
+            else: L.append([a, b])
+        T += [[a, b, k] for a, b in L if b - a > 5]
+    old = by_voiceprint(x) if muffled(x) else None
+    if old and T:                                       # through a telephone the new method misses speech that the old one hears: fill those gaps, with the person both agree on
+        n = len(p) + 100; A = np.zeros((p.shape[1], n), bool); names = sorted({w for *_, w in old}); B_ = np.zeros((len(names), n), bool)
+        for a, b, k in T: A[k, a:b] = True
+        for a, b, w in old: B_[names.index(w), int(a * 100):int(b * 100)] = True
+        O = A.astype(int) @ B_.T.astype(int); free = ~A.any(0)
+        for y in np.argsort(-O.max(0)):
+            k = int(O[:, y].argmax())
+            if O[k, y] <= 50: continue
+            O[k] = 0; e = np.flatnonzero(np.diff(np.pad((B_[y] & free).astype(np.int8), 1))); T += [[a, b, k] for a, b in zip(e[::2], e[1::2]) if b - a > 10]
+    elif old: return old
+    order = {}; return [(round(a / 100, 3), round(min(b / 100, len(x) / SR), 3), order.setdefault(k, f"S{len(order) + 1}")) for a, b, k in sorted(T)]
+
+def by_voiceprint(x, hop=2, near_=.33):
+    """The method used where the model above is missing, and to help it with telephone sound: overlapping ten-second windows are split into
+    voices, each voice gets a voiceprint, and voiceprints that sound alike become one speaker."""
     seg, emb = MODELS / "sherpa-onnx-pyannote-segmentation-3-0/model.onnx", MODELS / "wespeaker_en_voxceleb_resnet34_LM.onnx"
     if not (seg.exists() and emb.exists()): return None
-    o = ort.SessionOptions(); o.intra_op_num_threads = threads(); net = ort.InferenceSession(str(seg), o); name = net.get_inputs()[0].name
-    E = so.SpeakerEmbeddingExtractor(so.SpeakerEmbeddingExtractorConfig(model=str(emb), num_threads=threads())); W = 10 * SR; F = 589; step = 270 / SR; first = 991 / 2 / SR
-    combos = [(), (0,), (1,), (2,), (0, 1), (0, 2), (1, 2)]; T = int(len(x) / SR / step) + 2; starts = list(np.arange(0, max(.01, len(x) / SR - 10 + hop), hop)); parts, prints = [], []
+    parts, cuts = voice_parts(x, seg, hop); P = voice_prints(x, cuts, emb); keep = [i for i, v in enumerate(P) if v is not None]
+    return who_is_who(x, [parts[i] for i in keep], np.stack([P[i] for i in keep]), hop, near_) if keep else []
+
+def voice_parts(x, seg, hop):
+    import onnxruntime as ort
+    o = ort.SessionOptions(); o.intra_op_num_threads = threads(); net = ort.InferenceSession(str(seg), o); name = net.get_inputs()[0].name; W = 10 * SR; step = 270 / SR
+    combos = [(), (0,), (1,), (2,), (0, 1), (0, 2), (1, 2)]; starts = list(np.arange(0, max(.01, len(x) / SR - 10 + hop), hop)); parts, cuts = [], []
     for s in starts:
         a = int(s * SR); w = np.pad(x[a:a + W], (0, max(0, W - len(x[a:a + W])))); best = net.run(None, {name: w[None, None].astype(np.float32)})[0][0].argmax(axis=1); on = np.zeros((len(best), 3), bool)
         for c, who in enumerate(combos):
@@ -874,11 +1001,19 @@ def diarize(x, hop=2, near_=.33):
             if on[:, k].sum() * step < .25: continue
             alone = on[:, k] & (on.sum(axis=1) == 1); use = alone if alone.sum() * step > .6 else on[:, k]; idx = np.flatnonzero(np.repeat(use, 270)[:W]) + 495; idx = idx[idx + a < len(x)][:5 * SR]
             if len(idx) < .25 * SR: continue
-            st = E.create_stream(); st.accept_waveform(SR, x[a + idx]); st.input_finished()
-            if not E.is_ready(st): continue
-            v = np.array(E.compute(st)); parts.append((round(s / step), on[:, k], float(alone.sum() * step), s)); prints.append(v / (np.linalg.norm(v) + 1e-9))
-    if not parts: return []
-    P = np.stack(prints); N = len(P); D = 1 - P @ P.T; solid = [i for i in range(N) if parts[i][2] >= 1.0] or list(range(N)); C = [[i] for i in solid]
+            parts.append((round(s / step), on[:, k], float(alone.sum() * step), s)); cuts.append(a + idx)
+    return parts, cuts
+
+def voice_prints(x, cuts, emb):
+    import sherpa_onnx as so
+    E = so.SpeakerEmbeddingExtractor(so.SpeakerEmbeddingExtractorConfig(model=str(emb), num_threads=threads())); out = []
+    for c in cuts:
+        st = E.create_stream(); st.accept_waveform(SR, x[c]); st.input_finished(); v = np.array(E.compute(st)) if E.is_ready(st) else None; out.append(None if v is None else v / (np.linalg.norm(v) + 1e-9))
+    return out
+
+def who_is_who(x, parts, P, hop, near_):
+    F = 589; step = 270 / SR; first = 991 / 2 / SR; T = int(len(x) / SR / step) + 2; starts = list(np.arange(0, max(.01, len(x) / SR - 10 + hop), hop))
+    N = len(P); D = 1 - P @ P.T; solid = [i for i in range(N) if parts[i][2] >= 1.0] or list(range(N)); C = [[i] for i in solid]
     if len(solid) > 5:                                  # through a telephone or a cheap microphone even different voices look alike: raise the bar by how alike the least alike pairs are
         low = float(np.percentile((1 - D[np.ix_(solid, solid)])[np.triu_indices(len(solid), 1)], 20))
         if low < .45: near_ = min(.55, near_ + max(0, 1.3 * (low - .05)))         # (above that it is simply one person)
@@ -957,7 +1092,7 @@ def stage_audio(job, a):
             for L in to_lines(W):
                 s_, e_ = L[0][1], L[-1][2]; heard = max([voice_p(z.items()) for k, z in rows or [] if k < e_ and k + 1 > s_] or [0 if rows else 1]); text = " ".join(w[0] for w in L); u = text.lower().split(); loop = len(u) > 12 and len(set(u)) / len(u) < .3
                 T["speech"].append(dict(start=round(s_, 3), end=round(e_, 3), text=text, speaker=L[0][5], doubtful=[w[0] for w in L if w[4]], uncertain=bool(loop or sum(w[4] for w in L) > len(L) / 2), unlikely=heard < .1, background=L[0][6],
-                                        words=[[w[0], round(w[1], 2), round(w[2], 2), round(w[3], 2)] for w in L]))
+                                        words=[[w[0], round(w[1], 2), round(w[2], 2), round(w[3], 2)] for w in L], other=[[w[0], w[7]] for w in L if len(w) > 7 and w[7] and w[3] < -.35]))
             T["wordless"] = [[round(s, 2), round(e, 2)] for s, e in voices if not any(L["start"] < e and L["end"] > s for L in T["speech"])]
             T["speakers"] = len({s["speaker"] for s in T["speech"]} - {None})
         n = job.p("audio", f"track{num}")
@@ -1157,6 +1292,10 @@ def stage_text(job, a):
 # ---------- outputs ----------
 def junk(L): return L["score"] < .6 or (L["score"] < .9 and len(re.sub(r"\W", "", L["text"])) < 2)
 
+def unsure(S):
+    """Words that may be wrong, with what the other engine heard: 'hull (or: hole)'."""
+    alt = dict(S.get("other", [])); return [f"{w} (or: {alt.pop(w)})" if w in alt else w for w in S["doubtful"]] + [f"{w} (or: {a})" for w, a in alt.items() if w not in S["doubtful"]]
+
 def events(job):
     ev = []
     for c in job.info["chapters"]: ev.append((float(c["start_time"]), float(c["end_time"]), "CHAPTER", c.get("tags", {}).get("title", "")))
@@ -1166,7 +1305,7 @@ def events(job):
     tr = jload(job.p("audio.json")) or []
     for T in tr:
         k = f"[track {T['track']}]" if len(tr) > 1 else ""
-        ev += [(s["start"], s["end"], "SPEECH" + k, (f"{s['speaker']}: " if s["speaker"] else "") + s["text"] + (" [faint background voice, unsure]" if s.get("background") else " [unverified]" if s["unlikely"] else " [uncertain]" if s["uncertain"] else f" [unsure: {', '.join(s['doubtful'])}]" if s["doubtful"] else "") + "".join(f' [caption; heard unclearly as "{p}"]' if len(s["from_captions"]) == 1 else f' ["{q}" from caption, heard unclearly as "{p}"]' for p, q in s.get("from_captions", []))) for s in T["speech"]]
+        ev += [(s["start"], s["end"], "SPEECH" + k, (f"{s['speaker']}: " if s["speaker"] else "") + s["text"] + (" [faint background voice, unsure]" if s.get("background") else " [unverified]" if s["unlikely"] else " [uncertain]" if s["uncertain"] else f" [unsure: {', '.join(unsure(s))}]" if unsure(s) else "") + "".join(f' [caption; heard unclearly as "{p}"]' if len(s["from_captions"]) == 1 else f' ["{q}" from caption, heard unclearly as "{p}"]' for p, q in s.get("from_captions", []))) for s in T["speech"]]
         ev += [(p, q, "SPEECH" + k, "[voice heard, no words recognised]") for p, q in T.get("wordless", [])]
         by = {}
         for q in T["sounds"]: by.setdefault(q["group"], []).append(q)
