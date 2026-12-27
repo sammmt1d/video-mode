@@ -986,34 +986,64 @@ def muffled(x):
 
 def diarize(x):
     """Who speaks when: [(start, end, S1...)], numbered in order of appearance. Two people talking at once both appear."""
-    if not (MODELS / Voices.FILE).exists(): return by_voiceprint(x)
-    p = Voices()(x); T = []
+    old, *prints = by_voiceprint(x) or (None,)
+    if not (MODELS / Voices.FILE).exists(): return old
+    p = Voices()(x); n = len(p) + 200; T = []; solid = lambda L: sum(v >= 1.5 for v in {w: sum(q - p_ for p_, q, z in L if z == w) for *_, w in L}.values())
     for k in range(p.shape[1]):
         e = np.flatnonzero(np.diff(np.pad((p[:, k] > .5).astype(np.int8), 1))); L = []
         for a, b in zip(e[::2], e[1::2]):
             if L and a - L[-1][1] <= 30: L[-1][1] = b
             else: L.append([a, b])
-        T += [[a, b, k] for a, b in L if b - a > 5]
-    old = by_voiceprint(x) if muffled(x) else None
-    if old and T:                                       # through a telephone the new method misses speech that the old one hears: fill those gaps, with the person both agree on
-        n = len(p) + 100; A = np.zeros((p.shape[1], n), bool); names = sorted({w for *_, w in old}); B_ = np.zeros((len(names), n), bool)
-        for a, b, k in T: A[k, a:b] = True
+        T += [[a, b, (k, 0)] for a, b in L if b - a > 5]
+    # many people with a sentence each (street interviews, compilations): the model stops at eight and joins strangers; voiceprints do not
+    if old and (not T or solid(old) >= 6 and solid(old) >= solid([(a / 100, b / 100, k) for a, b, k in T]) + 2): return old
+    if old and muffled(x):                              # through a telephone it joins different voices, and misses speech that the voiceprints find
+        T = unmix(T, n, *prints); K = sorted({k for *_, k in T}); names = sorted({w for *_, w in old}); A, B_ = np.zeros((len(K), n), bool), np.zeros((len(names), n), bool)
+        for a, b, k in T: A[K.index(k), a:b] = True
         for a, b, w in old: B_[names.index(w), int(a * 100):int(b * 100)] = True
         O = A.astype(int) @ B_.T.astype(int); free = ~A.any(0)
         for y in np.argsort(-O.max(0)):
             k = int(O[:, y].argmax())
             if O[k, y] <= 50: continue
-            O[k] = 0; e = np.flatnonzero(np.diff(np.pad((B_[y] & free).astype(np.int8), 1))); T += [[a, b, k] for a, b in zip(e[::2], e[1::2]) if b - a > 10]
-    elif old: return old
+            O[k] = 0; e = np.flatnonzero(np.diff(np.pad((B_[y] & free).astype(np.int8), 1))); T += [[a, b, K[k]] for a, b in zip(e[::2], e[1::2]) if b - a > 10]
     order = {}; return [(round(a / 100, 3), round(min(b / 100, len(x) / SR), 3), order.setdefault(k, f"S{len(order) + 1}")) for a, b, k in sorted(T)]
 
+def unmix(T, n, parts, cuts, P, alike=.5, least=250):
+    """One "person" whose voiceprints fall into clearly different groups becomes several. T: [start, end, person] in 10 ms."""
+    K = sorted({k for *_, k in T}); A, own, out = np.zeros((len(K), n), bool), {}, []
+    for a, b, k in T: A[K.index(k), a:b] = True
+    for part, c, v in zip(parts, cuts, P):
+        if part[2] >= 1.0: t = np.unique(np.clip(c // 160, 0, n - 1)); share = A[:, t].mean(1); k = int(share.argmax()); share[k] > .6 and own.setdefault(K[k], []).append((v, t))
+    for k in K:
+        mine, L = [t for t in T if t[2] == k], own.get(k, []); G = groups(np.stack([v for v, _ in L]), alike) if len(L) > 1 else []; cover = []
+        for g in G:
+            c = np.zeros(n); [c.__setitem__(L[i][1], c[L[i][1]] + 1) for i in g]
+            if (c > 0).sum() >= least: cover.append(c)
+        if len(cover) < 2: out += mine; continue
+        lab, known = np.argmax(cover, 0), np.max(cover, 0) > 0; usual = int(np.bincount(lab[known]).argmax())
+        for a, b, _ in mine:                            # each stretch goes to the group its sound belongs to, changing over only where the voice does
+            at = np.flatnonzero(known[a:b]) + a; seg = [[a, int(lab[at[0]]) if len(at) else usual]]
+            for t in at:
+                if lab[t] != seg[-1][1]: seg.append([int(t), int(lab[t])])
+            out += [[s, e, (k[0], l)] for (s, l), e in zip(seg, [*[q[0] for q in seg[1:]], b]) if e - s > 5]
+    return out
+
+def groups(P, alike):
+    """Join the two most alike groups of voiceprints until none are alike enough."""
+    S, C = P @ P.T, [[i] for i in range(len(P))]
+    while len(C) > 1:
+        M = np.array([[S[np.ix_(a, b)].mean() if i < j else -9 for j, b in enumerate(C)] for i, a in enumerate(C)]); i, j = np.unravel_index(M.argmax(), M.shape)
+        if M[i, j] < alike: break
+        C[i] += C.pop(j)
+    return C
+
 def by_voiceprint(x, hop=2, near_=.33):
-    """The method used where the model above is missing, and to help it with telephone sound: overlapping ten-second windows are split into
-    voices, each voice gets a voiceprint, and voiceprints that sound alike become one speaker."""
+    """Overlapping ten-second windows are split into voices, each voice gets a voiceprint, and voiceprints that sound alike become one speaker.
+    Used alone where the model above is missing, and to help it: (turns, voices, their samples, voiceprints)."""
     seg, emb = MODELS / "sherpa-onnx-pyannote-segmentation-3-0/model.onnx", MODELS / "wespeaker_en_voxceleb_resnet34_LM.onnx"
     if not (seg.exists() and emb.exists()): return None
-    parts, cuts = voice_parts(x, seg, hop); P = voice_prints(x, cuts, emb); keep = [i for i, v in enumerate(P) if v is not None]
-    return who_is_who(x, [parts[i] for i in keep], np.stack([P[i] for i in keep]), hop, near_) if keep else []
+    parts, cuts = voice_parts(x, seg, hop); P = voice_prints(x, cuts, emb); keep = [i for i, v in enumerate(P) if v is not None]; parts, cuts, P = ([L[i] for i in keep] for L in (parts, cuts, P))
+    return (who_is_who(x, parts, np.stack(P), hop, near_) if keep else []), parts, cuts, P
 
 def voice_parts(x, seg, hop):
     import onnxruntime as ort
