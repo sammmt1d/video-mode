@@ -828,7 +828,7 @@ def transcribe(L, x, regions, who):
     A = sorted((w for s, e in regions for w in L.words(x, max(0, s - .2), e + .2)), key=lambda w: w[1]); B, missing = [], silent(A)
     for s, e in quiet_cuts(x, 15):                      # a second hearing with other cuts, for every stretch that is not clear-cut
         near_ = [w for w in A if s <= (w[1] + w[2]) / 2 < e]
-        B += L.words(x, s, e) if TWICE or any(w[3] < -.5 for w in near_) or any(p < e and q > s for p, q in missing) or any(p < e and q > s for p, q in win) else [w[:] for w in near_]
+        B += L.words(x, s, e) if TWICE or not L.reader and any(w[3] < -.5 for w in near_) or any(p < e and q > s for p, q in missing) or any(p < e and q > s for p, q in win) else [w[:] for w in near_]      # (with a second engine, doubtful words are its business)
     crammed = lambda k: (r := W[max(0, k - 2):k + 3]) and len(r) > 3 and r[-1][1] - r[0][1] < .075 * len(r); voiced = lambda w: any(s - .2 <= w[1] <= e + .1 for s, e in regions)
     W = reconcile(A, sorted(B, key=lambda w: w[1]), again, lambda t: any(p < t < q for p, q in win)); W = [w for k, w in enumerate(W) if not (w[4] and (crammed(k) or not voiced(w)))]        # several words in no time at all, or in silence, are an echo of the engine
     gaps = silent(W)
