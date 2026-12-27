@@ -848,10 +848,15 @@ def transcribe(L, x, regions, who):
     W.sort(key=lambda w: w[1]); last = None
     if L.reader:                                        # the second engine reads every stretch of speech, in pieces of up to 24 s cut at pauses
         P = []
-        for s, e in sorted([(max(0, s - .3), min(dur, e + .3)) for s, e in regions] + [(max(0, w[1] - .3), min(dur, w[2] + .3)) for w in W]):
-            if P and s - P[-1][1] < 1.2 and max(e, P[-1][1]) - P[-1][0] <= 24: P[-1][1] = max(e, P[-1][1])
-            elif not P or e > P[-1][1]: P.append([max(s, P[-1][1]) if P else s, e])
-        P = [(s + a, s + b) for s, e in P for a, b in (quiet_cuts(x[int(s * SR):int(e * SR)], 18) if e - s > 24 else [(0, e - s)])]; got = []; mid_ = lambda w: (w[1] + w[2]) / 2
+        def cover(L):                                   # stretches joined up to 24 s; one is never cut in the middle of a sentence just to fill a piece
+            Q = []
+            for s, e in sorted(L):
+                if Q and s - Q[-1][1] < 1.2 and max(e, Q[-1][1]) - Q[-1][0] <= 24: Q[-1][1] = max(e, Q[-1][1])
+                elif not Q or e > Q[-1][1]: Q.append([max(s, Q[-1][1]) if Q else s, e])
+            return Q
+        P = cover((max(0, s - .3), min(dur, e + .3)) for s, e in regions); mid_ = lambda w: (w[1] + w[2]) / 2
+        P = sorted(P + cover((max(0, w[1] - .3), min(dur, w[2] + .3)) for w in W if not any(s <= mid_(w) < e for s, e in P)))       # words found where no voice was detected
+        P = [(s + a, s + b) for s, e in P for a, b in (quiet_cuts(x[int(s * SR):int(e * SR)], 18) if e - s > 24 else [(0, e - s)])]; got = []
         for k, (s, e) in enumerate(P):
             if e - s < .15: continue
             got += second_opinion(L.reader, x, [w[:5] for w in W if s <= mid_(w) < e], s, e, lambda t: any(a - .1 <= t <= b + .1 for a, b in regions))

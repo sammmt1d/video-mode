@@ -1,5 +1,5 @@
 """Real recordings with human transcripts, for comparing speech engines.
-realspeech.py get dev|held            40 recordings each from six sources, into data/speech/<part>/
+realspeech.py get dev|held|held2|held3            40 recordings each from six sources, into data/speech/<part>/
 realspeech.py run dev|held <engine>   parakeet | unified | cohere | qwen     -> data/speech/<part>/<engine>.json
 realspeech.py score dev|held <engine> [<engine> ...]"""
 import io, json, re, subprocess, sys, time, urllib.parse, urllib.request
@@ -19,7 +19,7 @@ def fetch(part):
     def rows(k):
         ds, cfg, sp = SRC[k]; q = dict(dataset=ds, config=cfg, split=sp); n = json.loads(get(S + "size?" + urllib.parse.urlencode(dict(dataset=ds, config=cfg))))["size"]["splits"]; n = next(x["num_rows"] for x in n if x["split"] == sp); out = []
         for i in range(8):                                                 # eight places in the set, the held-out ones half way between
-            at = int((i + (.25 if part == "dev" else .75)) * n / 8); R = json.loads(get(S + "rows?" + urllib.parse.urlencode(dict(q, offset=at, length=14))))["rows"]; kept = 0
+            at = int((i + {"dev": .25, "held": .75, "held2": .5, "held3": .05}[part]) * n / 8); R = json.loads(get(S + "rows?" + urllib.parse.urlencode(dict(q, offset=at, length=14))))["rows"]; kept = 0
             for r in R:
                 r = r["row"]; t = r.get("text") or r.get("norm_text") or ""; a = r["audio"]; dur = r.get("audio_length_s") or r.get("duration") or 0
                 if kept == 5 or len(re.findall(r"[a-zA-Z]+", re.sub(r"<[^>]*>", "", t))) < 5: continue
