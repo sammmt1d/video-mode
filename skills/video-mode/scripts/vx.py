@@ -1109,6 +1109,8 @@ def stage_audio(job, a):
             voices = [(s, e) for s, e, L in (G or {}).get("events", []) if voice_p(L) >= .5]; seg = speech_regions(x, G)
             t1 = time.time(); who = diarize(x); t2 = time.time()
             if who is None: T["problems"].append("speaker model missing")
+            elif not (MODELS / Voices.FILE).exists(): T["problems"].append("newer speaker model missing: voices are told apart less reliably")
+            if not rec.reader: T["problems"].append("second speech model missing: the words come from one engine only")
             W, both = transcribe(rec, x, seg, who); T["overlaps"] = [[round(s, 2), round(e, 2)] for s, e in both]; T["timing"] = dict(sounds_and_voice=round(t1 - t0, 1), speakers=round(t2 - t1, 1), words=round(time.time() - t2, 1), heard_seconds=round(rec.seconds, 1))
             for L in to_lines(W):
                 s_, e_ = L[0][1], L[-1][2]; heard = max([voice_p(z.items()) for k, z in rows or [] if k < e_ and k + 1 > s_] or [0 if rows else 1]); text = " ".join(w[0] for w in L); u = text.lower().split(); loop = len(u) > 12 and len(set(u)) / len(u) < .3
@@ -1584,6 +1586,8 @@ def cmd_strip(a):
     for f in fr:
         if s - 1e-4 <= f["t"] <= e + 1e-4 and (not a.fps or f["t"] - last >= 1 / a.fps - 1e-4): ns.append(f["n"]); last = f["t"]
     if not ns: die("no frames in that range")
+    found = len(ns)
+    if not a.fps and not a.all and found > 25: ns = [ns[round(i * (found - 1) / 19)] for i in range(20)]      # one sheet; the trace has every frame
     tmp = d / "new"; shutil.rmtree(tmp, ignore_errors=True); tmp.mkdir(); extract(job, ns, tmp, "jpg")
     asp = job.video["width"] / job.video["height"]; zoom = ""
     if a.crop:
@@ -1594,7 +1598,7 @@ def cmd_strip(a):
     for k in range(0, len(ns), a.per_sheet):
         o = d / f"strip_{ns[k]:07d}-{ns[min(k + a.per_sheet, len(ns)) - 1]:07d}{zoom}.jpg"
         draw_sheet([(tmp / f"f{n:07d}.jpg", f"{ts(fr[n]['t'])} #{n}", fr[n]["cut"], talk(fr[n]["t"], nxt.get(n, fr[n]["t"] + .04))) for n in ns[k:k + a.per_sheet]], cols, w, h, o); print(o.resolve())
-    shutil.rmtree(tmp); print(f"{len(ns)} frames" + ("" if a.fps else " (every frame in the range)"))
+    shutil.rmtree(tmp); print(f"{len(ns)} frames" + ("" if a.fps else " (every frame in the range)" if len(ns) == found else f" of {found}, evenly spaced; --all shows every one, a shorter range shows more of it"))
 
 def cmd_trace(a):
     """Motion trace of a stretch, every frame, optionally of one part of the picture or through a chosen point."""
@@ -1717,7 +1721,7 @@ def main():
     p = add("run", cmd_run, "analyse a video file or link (re-running resumes)"); p.add_argument("video"); p.add_argument("-o", "--out")
     p.add_argument("--res", type=int, default=1080, help="for links: preferred picture size"); p.add_argument("--force", action="store_true")
     p = add("frame", cmd_frame, "exact full-resolution frame(s)"); p.add_argument("dir"); p.add_argument("at", nargs="+", help="time (75.2, 1:15.2) or #frame"); p.add_argument("--crop", help="x,y,w,h as fractions 0-1; small areas are enlarged")
-    p = add("strip", cmd_strip, "contact sheets of a time range, every frame unless --fps"); p.add_argument("dir"); p.add_argument("start"); p.add_argument("end"); p.add_argument("--crop", help="x,y,width,height as fractions: enlarge one part, e.g. the hands"); p.add_argument("--fps", type=float); p.add_argument("--per-sheet", type=int, default=20)
+    p = add("strip", cmd_strip, "contact sheet of a time range: every frame when short, else 20 evenly spaced"); p.add_argument("dir"); p.add_argument("start"); p.add_argument("end"); p.add_argument("--crop", help="x,y,width,height as fractions: enlarge one part, e.g. the hands"); p.add_argument("--fps", type=float); p.add_argument("--all", action="store_true", help="every frame, over as many sheets as it takes"); p.add_argument("--per-sheet", type=int, default=20)
     p = add("trace", cmd_trace, "motion trace of a time range: movement, loudness and speakers against time"); p.add_argument("dir"); p.add_argument("start"); p.add_argument("end"); p.add_argument("--crop", help="x,y,width,height as fractions: only this part"); p.add_argument("--at", help="x,y as fractions: where the two lines run")
     p = add("listen", cmd_listen, "second pass over a stretch of audio"); p.add_argument("dir"); p.add_argument("start"); p.add_argument("end"); p.add_argument("--track", type=int, default=1)
     p = add("seen", cmd_seen, "record what a contact sheet shows"); p.add_argument("dir"); p.add_argument("sheet", help="a sheet name, or: all"); p.add_argument("notes")

@@ -33,7 +33,7 @@ In Claude Code:
 ```
 
 or upload the file `video-mode.plugin` made by `bash build.sh`. The first video installs the tools into `~/.cache/video-mode`
-(about 1.4 GB). Needs Linux or macOS, Python 3.10+, and ffmpeg.
+(about 3 GB). Needs Linux or macOS, Python 3.10+, and ffmpeg.
 
 ## Folders
 
