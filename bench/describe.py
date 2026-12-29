@@ -31,7 +31,7 @@ def ask(v):
 def said(v): return next(x for x in map(json.loads, (l for l in (A / f"{v}.jsonl").read_text().splitlines() if l.startswith("{"))) if x.get("type") == "result")["result"]
 def grade(v):
     f = A / f"{v}.grade.json"
-    if f.exists(): return
+    if f.exists() or not (A / f"{v}.jsonl").exists(): return
     old = W.parent / os.environ.get("FACTS", "-") / "described" / f"{v}.grade.json"; ref = K[v]       # same facts as an earlier version, so that the two can be compared
     if old.exists(): ref = "(already broken into facts; keep exactly these, in this order)\n" + "\n".join("- " + x["fact"] for x in json.loads(old.read_text()))
     if isinstance(K[v], list):                           # facts written by people: keep them exactly
