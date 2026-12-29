@@ -269,7 +269,7 @@ def camera_hold(cam, times, cuts, end):
             if m is not None and a <= u and v < b and 0 < dt <= .25: V.append((float(times[u]), m[0] / dt, m[1] / dt))
         if len(V) < 8: continue
         V = np.array(V, float); n = max(3, round(.8 / max(1e-3, float(np.median(np.diff(V[:, 0])))))) | 1; left = [V[:, k] - np.convolve(np.pad(V[:, k], n // 2, "edge"), np.ones(n) / n, "valid") for k in (1, 2)]; j = float(np.median(np.hypot(*left))) * 100
-        w = "steady" if j < .5 else None if j < 1 else "held by hand: " + ("slightly unsteady" if j < 3 else "shakes" if j < 8 else "shakes strongly")
+        w = "no hand shake" if j < .5 else None if j < 1 else "held by hand: " + ("slightly unsteady" if j < 3 else "shakes" if j < 8 else "shakes strongly")
         if w and out and out[-1][2] == w and p - out[-1][1] < 2: out[-1] = (out[-1][0], q, w)
         elif w: out.append((p, q, w))
     return out
