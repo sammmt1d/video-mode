@@ -7,7 +7,7 @@ from pathlib import Path
 B = Path(__file__).resolve().parent; R = B / "data/real"; what, st = sys.argv[1:3]; V = R / st
 
 def session(prompt, cwd, tools=(), extra=()):
-    r = subprocess.run(["claude", "-p", prompt, "--output-format", "stream-json", "--verbose", "--strict-mcp-config", "--disable-slash-commands", "--tools", "Read,Bash" if tools else "", "--disallowedTools", "Write,Edit,WebSearch,WebFetch,Agent,Task" + ("" if tools else ",Read,Bash,Glob,Grep"), *(["--allowedTools", ",".join(tools)] if tools else []), *extra, "--max-turns", "40"], cwd=cwd, capture_output=True, text=True, timeout=1500, stdin=subprocess.DEVNULL)
+    r = subprocess.run(["claude", "-p", prompt, "--output-format", "stream-json", "--verbose", "--strict-mcp-config", "--disable-slash-commands", "--tools", "Read,Bash" if tools else "", "--disallowedTools", "Write,Edit,WebSearch,WebFetch,Agent,Task" + ("" if tools else ",Read,Bash,Glob,Grep"), *(["--allowedTools", ",".join(tools)] if tools else []), *extra, *(["--model", os.environ["MODEL"]] if os.environ.get("MODEL") else []), "--max-turns", "40"], cwd=cwd, capture_output=True, text=True, timeout=1500, stdin=subprocess.DEVNULL)
     return r.stdout, next((x for x in map(json.loads, (l for l in r.stdout.splitlines() if l.startswith("{"))) if x.get("type") == "result"), {})
 
 if what == "draw":

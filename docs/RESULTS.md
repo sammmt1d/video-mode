@@ -4,6 +4,78 @@ Honest figures only. "Unseen" means the clips were made or fetched after the cod
 "After fixes" means the same clips again once their mistakes had been looked into, so those figures flatter the tool.
 Machine: 4-core Linux cloud container, no graphics card.
 
+## Version 2.2.0
+
+**Read this first.** Test sessions use whichever Claude model is active, and until now I did not record which one. Two different models answered different sets:
+a smaller one the sealed set of 2.1.0 (84%) and the last completeness tests of 2.1 (open3, the denser pictures, the stricter notes), a larger one everything else. Numbers from
+different models must not be compared. Every score now prints the model.
+
+### Questions, sealed, first attempt
+
+| Set | Version | Model | Right |
+|---|---|---|---|
+| sealed1, 52 videos | 2.1.0 | smaller | 102 of 121 (84%) |
+| **sealed2, 60 new videos** | **2.2.0** | larger | **123 of 128 (96%)**; 104 of 106 when 90% sure or more |
+| 23 of the same 60 | 2.1.1 | larger | 43 of 44 |
+| the same 23 | 2.2.0 | larger | 43 of 44, the same one wrong |
+
+So 2.2.0 does **not** answer these questions better than 2.1.1; the model makes the difference. Of the five misses, two or three are arguable. This kind of test is close to its ceiling.
+
+### Completeness, against facts written down by people
+
+| Set | Facts covered |
+|---|---|
+| hdev, 10 videos (development) | 154 of 184 (84%) |
+| **hseal, 20 videos, sealed, first attempt** | **287 of 355 (81%)**, 83% weighted by importance; actions 81%, events 81%, objects 77% |
+
+CaReBench and TUNA-Bench, 6 to 48 seconds. 2.1.1 was not run on them, so this is a level, not a gain. The earlier 67-69% used machine-written references: in the weakest video,
+about 10 of 22 "missing" facts were false (food that is never served, a shirt that never changes) and about 5 were in the answer in other words. People make mistakes as well: in
+all three disputes I checked about left and right hands, the answer was right and the annotator wrong. What is really missed: small things (a watch, a bracelet), brief gestures, camera shake (now measured).
+Two independent answers miss the same facts (86 and 93 of 143, together 96), so looking twice does not help. 60% more pictures did not either.
+
+### Speech, on real recordings (meetings, calls, YouTube, accents, everyday microphones, books)
+
+| | 2.1.1 | 2.2.0 |
+|---|---|---|
+| **240 untouched recordings, 4,258 words: word errors** | 11.0% | **9.6%** |
+| accents / calls / everyday microphones | 14.1 / 12.7 / 14.3% | 11.4 / 11.5 / 9.3% |
+| seven difficult recordings, words missed (accents, noise, crowd, phone, overlap, quiet, meeting) | 3.6% | 2.8% (better in noise, crowd, overlap, meeting, same in quiet and phone; worse on the small accents sample, 3.5 to 5.4%, although the larger one above improves) |
+| planted speech in the synthetic videos: missed / wrong | 1.7 / 2.1% | 1.3 / 1.6% |
+
+A first version of the new pipeline gained nothing on held-out data (11.11 against 11.13%): it cut the sound in the middle of sentences. Found, fixed, and measured again on new recordings.
+Limit: where three different engines agree, 5% of the words still differ from the human transcript, mostly spelling ("$17 billion"), stutters and slips of the transcriber. The best choice among all engines would reach about 8%.
+
+### Who speaks, on real YouTube recordings (VoxConverse)
+
+| | 2.1.1 | 2.2.0 |
+|---|---|---|
+| **held-out, 20 clips: speaker error** | 19.4% | **10.1%** |
+| right number of people | 10 of 20 | 18 of 20 |
+| the same over a telephone: right person | 88% | 91% |
+| artificial: ten strangers, one sentence each, by telephone | 71% | 71% (not improved) |
+
+### Counting repetitions, 30 untouched clips, traces only, same model
+
+2.1.1: 16 exact, 21 within one, 19 right options. 2.2.0: **20 exact, 25 within one, 23 right options**; when 80% sure or more, 13 of 13. An earlier attempt with enlarged lanes only
+looked better in development (16 against 11 right options) and was worse on fresh clips (16 against 21); it was dropped.
+Automatic counting stays below 50% exact even on clearly rhythmic movement and is not used.
+
+### Regression, usage, speed
+
+- Planted events 333 of 336, on-screen text 264 of 265, invented text 0, all 15 file formats, camera moves 13 of 13: unchanged.
+- Usage: strips are one sheet by default. The same four videos cost 44% less with slightly better answers.
+- Processing 5 / 15 / 30 / 60 / 90 / 120 / 180 s of video: 11 / 36 / 36 / 59 / 64 / 83 / 149 s, a little faster than before in spite of two more models.
+- Camera steadiness: 35 of 36 videos that people called shaky measure above the threshold for steady.
+
+### Privacy
+
+Until 2.1.1 the package `openvino-telemetry`, installed with the text reader, reported a random number and version details to Google Analytics. The README said that nothing was sent; that was
+wrong. 2.2.0 removes the package, also from existing installs. Nothing from a video was ever part of it.
+
+---
+
+# Earlier results (2.1 and before)
+
 ## Test clips with known answers
 
 `bench/make.py` builds clips of 5, 15, 30, 60, 90, 120 and 180 seconds at different sizes and frame rates, from real
